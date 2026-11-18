@@ -133,6 +133,8 @@ class IngestionCandidatesMixin:
             }
         # The project whose nodes an auto capture may retire or fold into: an unbound capture owns its candidate's.
         owner = caller_project_id or str(candidate.get("project_id") or "architectos")
+        # An auto-captured node is authored by that owner, so the same project may replace it later.
+        author = owner if auto_capture is not None else caller_project_id
         node_type = str(payload.get("type") or candidate.get("type") or "Lesson")
         created_at = utc_now()
         cand_meta = dict(candidate.get("metadata") or {})
@@ -176,11 +178,16 @@ class IngestionCandidatesMixin:
                         },
                         decision,
                         caller_project_id,
+                        candidate_id=candidate_id if auto_capture is not None else "",
                     )
                     candidate["status"] = "promoted"
                     candidate["promoted_node_id"] = holder.id
                     candidate["promoted_at"] = utc_now()
-                    candidate["metadata"] = {**dict(candidate.get("metadata") or {}), "dedup_merged": True}
+                    candidate["metadata"] = {
+                        **dict(candidate.get("metadata") or {}),
+                        "dedup_merged": True,
+                        **({"auto_fold_event_id": folded["dedup"]["event_id"]} if auto_capture is not None else {}),
+                    }
                     candidate = self.repository.transition_memory_candidate(candidate, expected=expected)
                 if refresh_duplicates:
                     self._schedule_candidate_duplicate_refresh(candidate)
@@ -201,9 +208,9 @@ class IngestionCandidatesMixin:
         # own node at that id is rewritten in place, a node it does not own never is.
         with self.repository.transaction():
             replaced = self._locked_dedup_target(decision, owner) if auto_capture is not None and decision.action == "update" else None
-            if caller_project_id is not None:
+            if author is not None:
                 id_salt = self._caller_id_salt(
-                    node_type, node_label, node_scope, node_project, interface_id, node_text, caller_project_id,
+                    node_type, node_label, node_scope, node_project, interface_id, node_text, author,
                     replace_own=interface_id is not None,
                 )
             elif interface_id is not None:
@@ -220,13 +227,14 @@ class IngestionCandidatesMixin:
                 confidence,
                 metadata,
                 id_salt=id_salt,
-                author_project_id=caller_project_id,
+                author_project_id=author,
             )
             if replaced is not None:
-                node = self._supersede_in_transaction(node, replaced, decision, candidate_id)
+                node, edge_id = self._supersede_in_transaction(node, replaced, decision, candidate_id)
+                candidate["metadata"] = {**dict(candidate.get("metadata") or {}), "auto_replaced": {"old_id": replaced.id, "edge_id": edge_id}}
             elif decision.near_id:
                 # Stored beside a close node, one the caller does not own or mode=suggest: flag it for review.
-                node, _ = self._apply_dedup_relation(node, decision, {"source": "memory_candidate"}, caller_project_id)
+                node, _ = self._apply_dedup_relation(node, decision, {"source": "memory_candidate"}, author)
             candidate["status"] = "promoted"
             candidate["promoted_node_id"] = node.id
             candidate["promoted_at"] = utc_now()
@@ -271,8 +279,13 @@ class IngestionCandidatesMixin:
             raise DedupTargetChanged(decision.target_id)
         return target
 
-    def _supersede_in_transaction(self, node: MemoryNode, old: MemoryNode, decision: DedupDecision, candidate_id: str) -> MemoryNode:
-        """``node`` replaces ``old``: SUPERSEDES edge, ``old`` retired, dedup event. Runs in the caller's transaction, nothing best-effort."""
+    def _supersede_in_transaction(
+        self, node: MemoryNode, old: MemoryNode, decision: DedupDecision, candidate_id: str
+    ) -> tuple[MemoryNode, str]:
+        """``node`` replaces ``old``: SUPERSEDES edge, ``old`` retired, dedup event; returns ``(node, edge id)``.
+
+        Runs in the caller's transaction, nothing best-effort.
+        """
         edge = self.repository.add_edge(node.id, old.id, "SUPERSEDES", node.scope, 0.9)
         old.metadata = {**dict(old.metadata or {}), "invalid_at": node.created_at, "superseded_by": node.id}
         self.repository.upsert_node(old)
@@ -283,7 +296,7 @@ class IngestionCandidatesMixin:
             node.id, "dedup", actor="memory_candidate", details={**decision.to_dict(), "edge_id": edge.id, "candidate_id": candidate_id},
         )
         _LOG.info("node %s supersedes %s (candidate %s, edge %s)", node.id, old.id, candidate_id, edge.id)
-        return node
+        return node, edge.id
 
     def _hold_memory_candidate(
         self, candidate: dict[str, Any], held: MemoryNode, *, refresh_duplicates: bool = True

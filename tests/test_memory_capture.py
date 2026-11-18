@@ -4,9 +4,12 @@ from __future__ import annotations
 import itertools
 import json
 import re
+import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -21,6 +24,7 @@ from backend.architectos.memory_capture import (
 )
 from backend.architectos.memory_dedup import DedupDecision
 from backend.architectos.models import MemoryNode
+from backend.architectos.server import ArchitectOSHandler
 from backend.architectos.service import ArchitectOSService
 
 DECISION = "Architecture decision: never commit directly to main."
@@ -50,6 +54,34 @@ RATE_5000_RU = "Лимит запросов к API составляет 30 за�
 REDIS = "We use Redis for the session cache in the production environment of the billing service"
 REDIS_NOT = "We do not use Redis for the session cache in the production environment of the billing service"
 PREFERENCE = "I prefer answers in 5 short bullet points with the key command first"
+# Two statements that share their first 240 characters and differ in the tail only (no number, no negation).
+LONG_FACT = (
+    "The nightly export job copies every closed ticket of the billing workspace to the archive bucket, compresses the batch "
+    "with the agreed codec, verifies the checksum of each uploaded object, writes a manifest next to the batch and only then "
+    "removes the staged files from the shared volume of the"
+)
+LONG_FACT_STAGING = f"{LONG_FACT} staging cluster"
+LONG_FACT_PRODUCTION = f"{LONG_FACT} production cluster"
+# Base fact and a fuller restatement of it: the pair a faked LLM judge folds (memory_dedup.llm_judge).
+FOLD_A = (
+    "The dedup index is rebuilt when its rows are older than the current feature version",
+    "The dedup index is rebuilt in the background by the desktop app when its rows are older than the current feature version",
+)
+FOLD_B = (
+    "Review candidates expire after seven days unless a person accepts them in the queue",
+    "Review candidates expire after seven days unless a person accepts them in the queue and then they are purged after thirty days",
+)
+FOLD_C = (
+    "Nightly backups of the project database run with compression enabled on the storage node",
+    "Nightly backups of the project database run with compression enabled on the storage node and are kept for two weeks",
+)
+# Cache facts of a second project: a value change gives it a replaced fact of its own.
+CACHE_20 = "The cache layer evicts entries after 20 minutes of inactivity in every region"
+CACHE_40 = CACHE_20.replace("20", "40")
+
+CLOCK_START = datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
+# Delay before the next attempt after the 1st, 2nd, 3rd and 4th failed attempt (the failed turn is attempt 1); the 5th failure closes the row.
+BACKOFF_MINUTES = (1, 5, 15, 60)
 
 
 def new_project() -> str:
@@ -136,6 +168,123 @@ def closed_for(service: ArchitectOSService, project_id: str, reason: str) -> lis
         item for item in candidates_of(service, project_id, "rejected")
         if any(reason in found for found in close_reasons(item))
     ]
+
+
+class FakeClock:
+    """The time source of the auto-capture retry: the seam is ``service._auto_capture_now() -> aware UTC datetime``."""
+
+    def __init__(self) -> None:
+        self.now = CLOCK_START
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def locked() -> sqlite3.OperationalError:
+    return sqlite3.OperationalError("database is locked")
+
+
+def stored_rows(service: ArchitectOSService, project_id: str) -> list[dict[str, Any]]:
+    """Every candidate row of the project as stored, whatever the Review Queue listing hides."""
+    with service.repository._connect() as conn:  # noqa: SLF001 - a listing may hide the very rows the test inspects
+        rows = conn.execute("SELECT payload FROM memory_candidates WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()
+    return [json.loads(row["payload"]) for row in rows]
+
+
+def capture_state(row: dict[str, Any]) -> dict[str, Any]:
+    return dict((row.get("metadata") or {}).get("auto_capture") or {})
+
+
+def parse_time(value: Any) -> datetime:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def clock_stamp(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def world(service: ArchitectOSService) -> dict[str, Any]:
+    """Every node (with events), edge and candidate row as a write could change them."""
+    repository = service.repository
+    with repository._connect() as conn:  # noqa: SLF001
+        rows = conn.execute("SELECT id, payload FROM memory_candidates ORDER BY id").fetchall()
+    return {
+        "nodes": {node.id: node_view(service, node.id) for node in repository.list_nodes()},
+        "edges": sorted((edge.id, edge.source, edge.target, edge.type) for edge in repository.list_edges()),
+        "candidates": {row["id"]: json.loads(row["payload"]) for row in rows},
+    }
+
+
+def capture_one(service: ArchitectOSService, project: str, text: str, chat: str, **kwargs: Any) -> tuple[MemoryNode, dict[str, Any]]:
+    """Capture one fact in its own chat and return the node it was promoted to (or folded into) and its candidate."""
+    enqueue_atoms(service, [text], project=project, chat=chat, **kwargs)
+    found = [item for item in candidates_of(service, project, "promoted") if (item.get("metadata") or {}).get("chat_id") == chat]
+    assert len(found) == 1, f"expected one promoted candidate of {chat}, found {len(found)}"
+    node = service.repository.get_node(str(found[0]["promoted_node_id"]))
+    assert node is not None
+    return node, found[0]
+
+
+def capture_fold(
+    service: ArchitectOSService, project: str, pair: tuple[str, str], chats: tuple[str, str] = ("chat-1", "chat-2")
+) -> tuple[MemoryNode, dict[str, Any], dict[str, Any]]:
+    """Write ``pair[0]``, then let a faked LLM judge fold ``pair[1]`` into it: the node, the fold candidate and its dedup event."""
+    service.update_settings({"memory_dedup": {"llm_judge": True}})
+    node, _ = capture_one(service, project, pair[0], chats[0])
+    verdict = {"action": "enrich", "confidence": 0.9, "reason": "adds detail", "provider": "test"}
+    with (
+        mock.patch.object(service, "_semantic_dedup_scores", return_value={node.id: 0.9}),
+        mock.patch.object(service, "_judge_dedup_pair", return_value=verdict),
+    ):
+        _, candidate = capture_one(service, project, pair[1], chats[1])
+    assert candidate["metadata"].get("dedup_merged"), "setup: the second fact is folded"
+    events = [
+        event for event in service.repository.list_memory_events(node.id)
+        if event["event_type"] == "dedup" and event["details"].get("action") == "enrich"
+    ]
+    assert len(events) == 1
+    folded = service.repository.get_node(node.id)
+    assert folded is not None
+    return folded, candidate, events[0]
+
+
+class _HandlerStub:
+    """What an ``ArchitectOSHandler`` method needs of ``self``, without a socket."""
+
+    def __init__(self, service: ArchitectOSService) -> None:
+        self._service = service
+        self.sent: tuple[dict[str, Any], HTTPStatus] | None = None
+
+    def get_service(self) -> ArchitectOSService:
+        return self._service
+
+    def _json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+        self.sent = (payload, status)
+
+
+def call_handler(service: ArchitectOSService, handler: str, payload: dict[str, Any]) -> tuple[dict[str, Any], HTTPStatus]:
+    """Run a POST route handler the way ``_handle`` does: an exception goes through ``_error``."""
+    stub = _HandlerStub(service)
+    try:
+        getattr(ArchitectOSHandler, handler)(stub, None, {}, payload)
+    except Exception as exc:  # noqa: BLE001 - what _handle funnels into _error
+        ArchitectOSHandler._error(stub, exc)  # type: ignore[arg-type]
+    assert stub.sent is not None
+    return stub.sent
+
+
+def age_row(service: ArchitectOSService, candidate_id: str, days: int) -> None:
+    """Make a decided candidate row ``days`` old (its decision time, which the purge windows count from)."""
+    row = service.repository.get_memory_candidate(candidate_id)
+    assert row is not None
+    stamp = clock_stamp(datetime.now(timezone.utc) - timedelta(days=days))
+    for key in ("rejected_at", "promoted_at"):
+        if row.get(key):
+            row[key] = stamp
+    capture = capture_state(row)
+    if "closed_at" in capture:
+        row["metadata"]["auto_capture"] = {**capture, "closed_at": stamp}
+    service.repository.update_memory_candidate(row)
 
 
 def pair_templates(row: dict[str, Any]) -> list[tuple[str, str]]:
@@ -288,12 +437,13 @@ class CapturePolicyServiceTests(unittest.TestCase):
         saved = turn["auto_accepted"][0]
         undone = self.service.undo_auto_capture({"candidate_id": saved["id"]})
         self.assertEqual(undone["candidate"]["status"], "rejected")
+        self.assertEqual(capture_state(undone["candidate"]).get("outcome"), "undone")
         node = self.service.repository.get_node(saved["promoted_node_id"])
         assert node is not None
         self.assertEqual(node.status, "archived")
         self.assertEqual(node.metadata.get("archived_reason"), "auto_capture_undo")
-        with self.assertRaises(ValueError):
-            self.service.undo_auto_capture({"candidate_id": saved["id"]})
+        # Stage 3 (section 8): a second undo is safe and changes nothing, it is no error any more.
+        self.assertTrue(self.service.undo_auto_capture({"candidate_id": saved["id"]}).get("already_undone"))
         with self.assertRaises(ValueError):
             self.service.undo_auto_capture({"candidate_id": "missing"})
 
@@ -814,6 +964,646 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(len(raced), 2, "premise: both writers took their decision on the same head before either wrote")
 
 
+    # -- undo of an auto capture (docs/notes/auto-capture-no-queue.md section 8) --------------------------
+    def _undo(self, candidate: dict[str, Any]) -> dict[str, Any]:
+        return self.service.undo_auto_capture({"candidate_id": candidate["id"]})
+
+    def _replacement_event(self, new: MemoryNode, candidate: dict[str, Any]) -> dict[str, Any]:
+        events = [
+            event for event in self.service.repository.list_memory_events(new.id)
+            if event["event_type"] == "dedup" and event["details"].get("candidate_id") == candidate["id"]
+        ]
+        self.assertEqual(len(events), 1, "the replacement is logged as one dedup event of the new node")
+        return events[0]
+
+    def _chain(self, texts: list[str]) -> tuple[str, list[MemoryNode], list[dict[str, Any]]]:
+        """One project where every text replaces the previous head: its nodes and candidates, oldest first."""
+        project = new_project()
+        captured = [capture_one(self.service, project, text, f"chat-{step}") for step, text in enumerate(texts)]
+        return project, [node for node, _ in captured], [candidate for _, candidate in captured]
+
+    def _closed_as(self, candidate: dict[str, Any]) -> tuple[Any, Any]:
+        row = self.service.repository.get_memory_candidate(candidate["id"])
+        assert row is not None
+        return row["status"], capture_state(row).get("outcome")
+
+    def test_undo_of_a_written_fact_archives_the_node_and_marks_the_candidate_undone(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                project = new_project()
+                node, candidate = capture_one(self.service, project, RATE_5000, "chat-1", template=template)
+                result = self._undo(candidate)
+                self.assertFalse(result.get("already_undone"))
+                self.assertEqual(self.service.repository.get_node(node.id).status, "archived")
+                self.assertEqual(self._closed_as(candidate), ("rejected", "undone"))
+                self.assertEqual(live_atoms(self.service, project), [])
+                before = world(self.service)
+                self.assertTrue(self._undo(candidate).get("already_undone"), "a second undo is safe")
+                self.assertEqual(world(self.service), before, "and changes nothing")
+
+    def test_an_undone_claim_is_not_captured_again_by_a_later_turn(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                project = new_project()
+                node, candidate = capture_one(self.service, project, RATE_5000, "chat-1", template=template)
+                self._undo(candidate)
+                for chat in ("chat-2", "chat-3"):
+                    enqueue_atoms(self.service, [RATE_5000], project=project, template=template, chat=chat)
+                    self.assertEqual([item.id for item in atom_nodes(self.service, project)], [node.id], chat)
+                    self.assertEqual(live_atoms(self.service, project), [], chat)
+                    self._assert_queue_empty(project)
+        # The same through the turn an MCP agent or a hook runs.
+        project = new_project()
+        turn = self.service.capture_memory_turn(DECISION, project_id=project)
+        self.assertEqual(len(turn["auto_accepted"]), 1)
+        self.service.undo_auto_capture({"candidate_id": turn["auto_accepted"][0]["id"]})
+        nodes_before = len(atom_nodes(self.service, project))
+        again = self.service.capture_memory_turn(DECISION, project_id=project)
+        self.assertEqual((again["auto_accepted"], again["queued"]), ([], []))
+        self.assertEqual(len(atom_nodes(self.service, project)), nodes_before)
+
+    def test_a_replacement_records_its_old_node_and_edge_on_the_candidate(self) -> None:
+        # Seam of the approach note (sections 4 and 8): metadata.auto_replaced = {old_id, edge_id}.
+        project = new_project()
+        old, _ = capture_one(self.service, project, RATE_5000, "chat-1")
+        _, candidate = capture_one(self.service, project, RATE_9000, "chat-2")
+        edges = [edge for edge in self.service.repository.list_edges() if edge.type == "SUPERSEDES"]
+        self.assertEqual(len(edges), 1)
+        self.assertEqual(candidate["metadata"].get("auto_replaced"), {"old_id": old.id, "edge_id": edges[0].id})
+
+    def test_a_fold_records_its_dedup_event_on_the_candidate(self) -> None:
+        # Seam of the approach note (sections 4 and 8): metadata.auto_fold_event_id.
+        _, candidate, event = capture_fold(self.service, new_project(), FOLD_A)
+        self.assertEqual(candidate["metadata"].get("auto_fold_event_id"), event["id"])
+
+    def test_undo_of_a_replacement_brings_the_old_value_back_in_one_step(self) -> None:
+        for entry in ("candidate", "dedup_event"):
+            with self.subTest(entry=entry):
+                project = new_project()
+                old, _ = capture_one(self.service, project, RATE_5000, "chat-1")
+                new, candidate = capture_one(self.service, project, RATE_9000, "chat-2")
+                self.assertEqual([node.id for node in live_atoms(self.service, project)], [new.id])
+                event = self._replacement_event(new, candidate)
+
+                def undo() -> dict[str, Any]:
+                    if entry == "candidate":
+                        return self._undo(candidate)
+                    return self.service.undo_memory_dedup({"event_id": event["id"]})
+
+                undo()
+                restored = self.service.repository.get_node(old.id)
+                assert restored is not None
+                self.assertTrue(is_live(restored), "the old value is the live fact again")
+                self.assertNotIn("superseded_by", restored.metadata)
+                self.assertFalse(restored.metadata.get("invalid_at"))
+                self.assertEqual(self.service.repository.get_node(new.id).status, "archived")
+                self.assertEqual(supersedes_edges(self.service), [])
+                self.assertEqual([node.id for node in live_atoms(self.service, project)], [old.id])
+                self.assertEqual(self._closed_as(candidate), ("rejected", "undone"))
+                hits = {hit["node"]["id"] for hit in self.service.search_memory(RATE_5000, project_id=project)["hits"]}
+                self.assertIn(old.id, hits, "the restored value is searchable again")
+                self.assertNotIn(new.id, hits)
+                self.assertIn("unsuperseded", [item["event_type"] for item in self.service.repository.list_memory_events(old.id)])
+                before = world(self.service)
+                self.assertTrue(undo().get("already_undone"), "a second undo is safe")
+                self.assertEqual(world(self.service), before)
+
+    def test_undo_of_a_replacement_is_one_transaction(self) -> None:
+        project = new_project()
+        old, _ = capture_one(self.service, project, RATE_5000, "chat-1")
+        _, candidate = capture_one(self.service, project, RATE_9000, "chat-2")
+        before = world(self.service)
+        with mock.patch.object(self.service.repository, "transition_memory_candidate", side_effect=locked()):
+            with self.assertRaises(Exception, msg="the undo writes its candidate status through the compare-and-swap"):  # noqa: B017
+                self._undo(candidate)
+        self.assertEqual(world(self.service), before, "the edge, both nodes and the candidate are rolled back together")
+        self._undo(candidate)
+        self.assertTrue(is_live(self.service.repository.get_node(old.id)))
+
+    def test_undo_of_a_replacement_goes_back_one_step_at_a_time(self) -> None:
+        project, (x, y, z), (_, cy, cz) = self._chain([RATE_5000, RATE_7000, RATE_9000])
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [z.id])
+        before = world(self.service)
+        with self.assertRaises(ValueError, msg="Y is not the head: Z replaced it"):
+            self._undo(cy)
+        self.assertEqual(world(self.service), before, "a refused undo changes nothing")
+        self._undo(cz)
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [y.id], "Y is back, X stays retired")
+        retired = self.service.repository.get_node(x.id)
+        assert retired is not None
+        self.assertEqual((bool(retired.metadata.get("invalid_at")), retired.metadata.get("superseded_by")), (True, y.id))
+        self.assertEqual(self.service.repository.get_node(z.id).status, "archived")
+        self.assertEqual(supersedes_edges(self.service), [(y.id, x.id)])
+        hits = {hit["node"]["id"] for hit in self.service.search_memory(RATE_7000, project_id=project)["hits"]}
+        self.assertEqual(hits & {x.id, y.id, z.id}, {y.id})
+        self._undo(cy)
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [x.id])
+        self.assertEqual(self.service.repository.get_node(y.id).status, "archived")
+        self.assertEqual(supersedes_edges(self.service), [])
+
+    def test_undo_of_a_value_that_flipped_back_restores_the_previous_value_not_the_first(self) -> None:
+        project, (x, y, x_again), (_, cy, cx_again) = self._chain([RATE_5000, RATE_9000, RATE_5000])
+        self.assertEqual(len({x.id, y.id, x_again.id}), 3, "setup: the flip back is a node of its own")
+        self._undo(cx_again)
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [y.id], "the first value is not revived")
+        self.assertEqual(self.service.repository.get_node(x_again.id).status, "archived")
+        self._undo(cy)
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [x.id])
+
+    def test_undo_out_of_order_is_a_conflict_on_both_http_entries(self) -> None:
+        _, (_, y, _), (_, cy, cz) = self._chain([RATE_5000, RATE_7000, RATE_9000])
+        event_of_y = self._replacement_event(y, cy)
+        before = world(self.service)
+        for handler, payload in (
+            ("_post_memory_capture_undo", {"candidate_id": cy["id"]}),
+            ("_post_memory_dedup_undo", {"event_id": event_of_y["id"]}),
+        ):
+            body, status = call_handler(self.service, handler, payload)
+            self.assertEqual(status, HTTPStatus.CONFLICT, handler)
+            self.assertIn(cz["id"], body["error"], "the answer names the later replacement to undo first")
+        self.assertEqual(world(self.service), before)
+        _, status = call_handler(self.service, "_post_memory_capture_undo", {"candidate_id": cz["id"]})
+        self.assertEqual(status, HTTPStatus.OK)
+
+    def test_undo_of_a_fold_reverts_the_merge_and_keeps_the_stored_node(self) -> None:
+        for entry in ("candidate", "dedup_event"):
+            with self.subTest(entry=entry):
+                project = new_project()
+                node, candidate, event = capture_fold(self.service, project, FOLD_A)
+                previous_text = str(event["details"]["previous_text"])
+                self.assertEqual(node.metadata.get("dedup_hits"), 1)
+
+                def undo() -> dict[str, Any]:
+                    if entry == "candidate":
+                        return self._undo(candidate)
+                    return self.service.undo_memory_dedup({"event_id": event["id"]})
+
+                undo()
+                kept = self.service.repository.get_node(node.id)
+                assert kept is not None
+                self.assertEqual(kept.status, "active", "the pre-existing node is never archived")
+                self.assertEqual(kept.text, previous_text)
+                self.assertEqual((kept.metadata.get("dedup_hits") or 0, kept.metadata.get("dedup_enrichments") or 0), (0, 0))
+                self.assertIn(event["id"], kept.metadata.get("dedup_undone") or [])
+                self.assertEqual([item.id for item in atom_nodes(self.service, project)], [node.id], "the folded fact is not restored as a node")
+                self.assertEqual(self._closed_as(candidate), ("rejected", "undone"))
+                before = world(self.service)
+                self.assertTrue(undo().get("already_undone"), "a second undo is safe")
+                self.assertEqual(world(self.service), before)
+
+    def test_an_undone_fold_is_not_folded_again(self) -> None:
+        project = new_project()
+        node, candidate, _ = capture_fold(self.service, project, FOLD_A)
+        self._undo(candidate)
+        undone_state = node_view(self.service, node.id)
+        verdict = {"action": "enrich", "confidence": 0.9, "reason": "adds detail", "provider": "test"}
+        with (
+            mock.patch.object(self.service, "_semantic_dedup_scores", return_value={node.id: 0.9}),
+            mock.patch.object(self.service, "_judge_dedup_pair", return_value=verdict),
+        ):
+            enqueue_atoms(self.service, [FOLD_A[1]], project=project, chat="chat-3")
+        self.assertEqual(node_view(self.service, node.id), undone_state, "the undone claim neither folds nor is written again")
+        self.assertEqual([item.id for item in atom_nodes(self.service, project)], [node.id])
+        self._assert_queue_empty(project)
+
+    def test_undo_of_a_fold_is_refused_when_the_node_was_edited_since(self) -> None:
+        project = new_project()
+        node, candidate, _ = capture_fold(self.service, project, FOLD_A)
+        node.text = f"{node.text} (edited by a person)"
+        self.service.repository.upsert_node(node)
+        before = world(self.service)
+        with self.assertRaises(ValueError):
+            self._undo(candidate)
+        self.assertEqual(world(self.service), before)
+
+    def _replacement_pair(self, project: str) -> dict[str, Any]:
+        old, _ = capture_one(self.service, project, CACHE_20, "chat-1")
+        new, candidate = capture_one(self.service, project, CACHE_40, "chat-2")
+        edge = next(edge for edge in self.service.repository.list_edges() if edge.type == "SUPERSEDES" and edge.source == new.id)
+        return {"old": old, "new": new, "candidate": candidate, "edge": edge.id}
+
+    @staticmethod
+    def _point_at(row: dict[str, Any], old_id: str, edge_id: str) -> None:
+        row["metadata"]["auto_capture"] = {**capture_state(row), "target_id": old_id}
+        row["metadata"]["auto_replaced"] = {"old_id": old_id, "edge_id": edge_id}
+
+    def test_undo_of_a_replacement_with_forged_ids_is_refused_and_changes_nothing(self) -> None:
+        # The ids of the candidate row are data: they may name nothing but this candidate's own replacement.
+        forgeries = {
+            "promoted node of another project": lambda row, own, other: row.update(promoted_node_id=other["new"].id),
+            "old node of another project": lambda row, own, other: self._point_at(row, other["new"].id, own["edge"]),
+            "old node and edge of another project": lambda row, own, other: self._point_at(row, other["old"].id, other["edge"]),
+            "edge of another project": lambda row, own, other: self._point_at(row, own["old"].id, other["edge"]),
+            "caller project of another project": lambda row, own, other: row["metadata"].update(auto_accepted_by=other["project"]),
+        }
+        for name, forge in forgeries.items():
+            with self.subTest(forgery=name):
+                own = self._replacement_pair(new_project())
+                foreign_project = new_project()
+                other = {**self._replacement_pair(foreign_project), "project": foreign_project}
+                row = self.service.repository.get_memory_candidate(own["candidate"]["id"])
+                assert row is not None
+                forge(row, own, other)
+                self.service.repository.update_memory_candidate(row)
+                before = world(self.service)
+                with self.assertRaises(ValueError):
+                    self._undo(row)
+                self.assertEqual(world(self.service), before, "no node archived or restored, no edge removed, the candidate stays promoted")
+
+    def test_undo_of_a_fold_with_forged_ids_is_refused_and_changes_nothing(self) -> None:
+        forgeries = {
+            "fold event of another project": lambda row, own, other: row["metadata"].update(auto_fold_event_id=other["event"]["id"]),
+            "fold event of another node": lambda row, own, other: row["metadata"].update(auto_fold_event_id=own["second_event"]["id"]),
+            "folded node of another project": lambda row, own, other: row.update(promoted_node_id=other["node"].id),
+        }
+        for name, forge in forgeries.items():
+            with self.subTest(forgery=name):
+                project, foreign_project = new_project(), new_project()
+                node, candidate, event = capture_fold(self.service, project, FOLD_A)
+                _, _, second_event = capture_fold(self.service, project, FOLD_C, ("chat-3", "chat-4"))
+                other_node, _, other_event = capture_fold(self.service, foreign_project, FOLD_B)
+                row = self.service.repository.get_memory_candidate(candidate["id"])
+                assert row is not None
+                forge(row, {"node": node, "event": event, "second_event": second_event}, {"node": other_node, "event": other_event})
+                self.service.repository.update_memory_candidate(row)
+                before = world(self.service)
+                with self.assertRaises(ValueError):
+                    self._undo(row)
+                self.assertEqual(world(self.service), before)
+
+    # -- retry after a technical failure (docs/notes/auto-capture-no-queue.md section 7) --------------------
+    # Seams the tests pin: candidate.metadata.auto_capture = {state: "retry", attempts, last_error, next_at};
+    # service._auto_capture_now() is the one clock; service.retry_auto_capture(limit=50) retries the due rows.
+    def _clocked(self) -> tuple[FakeClock, Any]:
+        clock = FakeClock()
+        return clock, mock.patch.object(self.service, "_auto_capture_now", side_effect=clock, create=True)
+
+    def _retry_due(self) -> Any:
+        self.assertTrue(
+            hasattr(self.service, "retry_auto_capture"),
+            "missing seam: service.retry_auto_capture(limit=50) retries the rows whose next_at is due on service._auto_capture_now()",
+        )
+        return self.service.retry_auto_capture()
+
+    def _statuses(self, project: str) -> set[str]:
+        return {str(event.get("status")) for event in self.service.repository.list_keeper_events(project_id=project, limit=200)}
+
+    def _only_row(self, project: str) -> dict[str, Any]:
+        rows = stored_rows(self.service, project)
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def _assert_waits_for_retry(self, project: str, attempts: int) -> dict[str, Any]:
+        """The one candidate row of the project waits for a retry: still ``candidate``, hidden from the Review Queue."""
+        row = self._only_row(project)
+        state = capture_state(row)
+        self.assertEqual(row["status"], "candidate")
+        self.assertEqual((state.get("state"), state.get("attempts")), ("retry", attempts))
+        self.assertEqual(queued_atoms(self.service, project), [], "a row waiting for a retry is not in the Review Queue")
+        return row
+
+    def test_a_technical_write_failure_leaves_a_hidden_retry_row_that_a_later_retry_writes(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                project = new_project()
+                clock, patched_clock = self._clocked()
+                with patched_clock:
+                    with mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+                        enqueue_atoms(self.service, [RATE_5000], project=project, template=template)  # the turn must not fail
+                    self.assertEqual(atom_nodes(self.service, project), [])
+                    row = self._assert_waits_for_retry(project, attempts=1)
+                    state = capture_state(row)
+                    self.assertEqual(parse_time(state["next_at"]), CLOCK_START + timedelta(minutes=BACKOFF_MINUTES[0]))
+                    self.assertIn("OperationalError", state["last_error"])
+                    self.assertIn("database is locked", state["last_error"])
+                    self.assertNotIn(RATE_5000, state["last_error"], "the error carries no fact text")
+                    self.assertIn("retry_scheduled", self._statuses(project))
+                    self.assertNotIn("candidate_created", self._statuses(project), "nothing was queued for review")
+                    clock.now = parse_time(state["next_at"]) - timedelta(seconds=1)
+                    self._retry_due()
+                    self.assertEqual(self._only_row(project), row, "a row that is not due is left untouched")
+                    self.assertEqual(atom_nodes(self.service, project), [])
+                    clock.now = parse_time(state["next_at"])
+                    self._retry_due()
+                self.assertEqual(len(live_atoms(self.service, project)), 1, "the retry writes the fact")
+                done = self._only_row(project)
+                self.assertEqual(done["status"], "promoted")
+                self.assertEqual(capture_state(done).get("outcome"), "written")
+                self.assertNotEqual(capture_state(done).get("state"), "retry")
+                self._assert_queue_empty(project)
+
+    def test_retry_backs_off_1_5_15_60_minutes_and_the_fifth_failure_closes_the_candidate(self) -> None:
+        project = new_project()
+        clock, patched_clock = self._clocked()
+        with patched_clock, mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            enqueue_atoms(self.service, [RATE_5000], project=project)  # attempt 1 fails at CLOCK_START
+            state = capture_state(self._assert_waits_for_retry(project, attempts=1))
+            due = parse_time(state["next_at"])
+            self.assertEqual(due, CLOCK_START + timedelta(minutes=BACKOFF_MINUTES[0]))
+            for attempts, delay in enumerate(BACKOFF_MINUTES[1:], start=2):
+                clock.now = due
+                self._retry_due()
+                state = capture_state(self._assert_waits_for_retry(project, attempts=attempts))
+                self.assertEqual(parse_time(state["next_at"]), due + timedelta(minutes=delay), f"after failure {attempts}")
+                due = parse_time(state["next_at"])
+            clock.now = due
+            self._retry_due()  # the fifth failed attempt
+        closed = self._only_row(project)
+        self.assertEqual(closed["status"], "rejected", "after the fifth failure the candidate is closed, not queued")
+        self.assertEqual(capture_state(closed).get("outcome"), "write_failed")
+        self.assertNotEqual(capture_state(closed).get("state"), "retry")
+        self.assertEqual(len(closed_for(self.service, project, "write_failed")), 1)
+        self.assertEqual(atom_nodes(self.service, project), [])
+        self._assert_queue_empty(project)
+        self.assertIn("dropped_write_failed", self._statuses(project))
+        with patched_clock, mock.patch.object(self.service.repository, "add_node") as add_node:
+            clock.now = due + timedelta(days=30)
+            self._retry_due()
+        add_node.assert_not_called()
+
+    def test_a_failure_while_closing_a_candidate_does_not_fail_the_turn_and_is_retried(self) -> None:
+        cases = {
+            "low_confidence": ("low_confidence", None, {"confidence": 0.5}),
+            "type": ("type", None, {"node_type": "Meeting"}),
+            "duplicate": ("duplicate", RATE_5000, {}),
+            "conflict": ("conflict", REDIS, {}),
+        }
+        incoming = {"low_confidence": RATE_5000, "type": RATE_5000, "duplicate": RATE_5000, "conflict": REDIS_NOT}
+        for name, (reason, stored, kwargs) in cases.items():
+            with self.subTest(close=name):
+                project = new_project()
+                real_transition = self.service.repository.transition_memory_candidate
+                if stored:
+                    capture_one(self.service, project, stored, "chat-0")
+                nodes_before = [node.id for node in atom_nodes(self.service, project)]
+
+                def reject_fails(candidate: dict[str, Any], *, expected: str) -> dict[str, Any]:
+                    if candidate.get("status") == "rejected":
+                        raise locked()
+                    return real_transition(candidate, expected=expected)
+
+                clock, patched_clock = self._clocked()
+                with patched_clock:
+                    with mock.patch.object(self.service.repository, "transition_memory_candidate", side_effect=reject_fails):
+                        enqueue_atoms(self.service, [incoming[name]], project=project, chat="chat-1", **kwargs)
+                    self.assertEqual([node.id for node in atom_nodes(self.service, project)], nodes_before, "nothing is written")
+                    waiting = [row for row in stored_rows(self.service, project) if row["status"] == "candidate"]
+                    self.assertEqual(len(waiting), 1, "the atom waits for a retry")
+                    self.assertEqual(capture_state(waiting[0]).get("state"), "retry")
+                    self._assert_queue_empty(project)
+                    clock.now = parse_time(capture_state(waiting[0])["next_at"])
+                    self._retry_due()
+                self.assertEqual(len(closed_for(self.service, project, reason)), 1, "the retry closes it as the gate decides")
+                self.assertEqual([node.id for node in atom_nodes(self.service, project)], nodes_before)
+                self._assert_queue_empty(project)
+
+    def test_a_replacement_whose_edge_write_fails_rolls_back_and_is_retried(self) -> None:
+        project = new_project()
+        stored, _ = capture_one(self.service, project, RATE_5000, "chat-1")
+        before = world(self.service)
+        real_add_edge = self.service.repository.add_edge
+
+        def supersedes_fails(*args: Any, **kwargs: Any) -> Any:
+            edge_type = kwargs.get("edge_type") or (args[2] if len(args) > 2 else None)
+            if edge_type == "SUPERSEDES":
+                raise locked()
+            return real_add_edge(*args, **kwargs)
+
+        clock, patched_clock = self._clocked()
+        with patched_clock:
+            with mock.patch.object(self.service.repository, "add_edge", side_effect=supersedes_fails):
+                enqueue_atoms(self.service, [RATE_9000], project=project, chat="chat-2")
+            after = world(self.service)
+            waiting = [row for row in stored_rows(self.service, project) if row["status"] == "candidate"]
+            self.assertEqual([item.id for item in atom_nodes(self.service, project)], [stored.id], "no new node")
+            self.assertEqual(after["nodes"], before["nodes"], "the old head is untouched and live")
+            self.assertEqual(after["edges"], before["edges"])
+            self.assertTrue(is_live(self.service.repository.get_node(stored.id)))
+            self.assertEqual(len(waiting), 1)
+            self.assertEqual(capture_state(waiting[0]).get("state"), "retry", "the candidate is retryable")
+            self._assert_queue_empty(project)
+            clock.now = parse_time(capture_state(waiting[0])["next_at"])
+            self._retry_due()
+        new = node_with(self.service, RATE_9000, project)
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [new.id])
+        self.assertIn((new.id, stored.id), supersedes_edges(self.service))
+        self.assertEqual(sorted(item["status"] for item in stored_rows(self.service, project)), ["promoted", "promoted"])
+        self.assertEqual(capture_state(next(item for item in stored_rows(self.service, project) if item["promoted_node_id"] == new.id)).get("outcome"), "replaced")
+
+    def test_a_fold_whose_dedup_event_write_fails_rolls_back_and_is_retried(self) -> None:
+        # The fold event is what undo reverts: it is written with the fold, never skipped as best-effort history.
+        project = new_project()
+        self.service.update_settings({"memory_dedup": {"llm_judge": True}})
+        node, _ = capture_one(self.service, project, FOLD_A[0], "chat-1")
+        before = node_view(self.service, node.id)
+        real_event = self.service.repository.record_memory_event
+
+        def dedup_event_fails(node_id: str, event_type: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            if event_type == "dedup":
+                raise locked()
+            return real_event(node_id, event_type, *args, **kwargs)
+
+        verdict = {"action": "enrich", "confidence": 0.9, "reason": "adds detail", "provider": "test"}
+        clock, patched_clock = self._clocked()
+        with (
+            patched_clock,
+            mock.patch.object(self.service, "_semantic_dedup_scores", return_value={node.id: 0.9}),
+            mock.patch.object(self.service, "_judge_dedup_pair", return_value=verdict),
+        ):
+            with mock.patch.object(self.service.repository, "record_memory_event", side_effect=dedup_event_fails):
+                enqueue_atoms(self.service, [FOLD_A[1]], project=project, chat="chat-2")
+            self.assertEqual(node_view(self.service, node.id), before, "the fold is rolled back with its event")
+            waiting = [row for row in stored_rows(self.service, project) if row["status"] == "candidate"]
+            self.assertEqual([capture_state(row).get("state") for row in waiting], ["retry"])
+            clock.now = parse_time(capture_state(waiting[0])["next_at"])
+            self._retry_due()
+        folded = self.service.repository.get_memory_candidate(waiting[0]["id"])
+        assert folded is not None
+        event = self.service.repository.get_memory_event(str(folded["metadata"].get("auto_fold_event_id") or ""))
+        assert event is not None
+        self.assertEqual((event["node_id"], event["details"].get("candidate_id")), (node.id, folded["id"]))
+
+    def test_the_idle_loop_retries_the_due_rows(self) -> None:
+        project = new_project()
+        clock, patched_clock = self._clocked()
+        with patched_clock:
+            with mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+                enqueue_atoms(self.service, [RATE_5000], project=project)
+            row = self._only_row(project)
+            # Whatever a failure stamped, the row is due and in the schema of the note (the loop is the subject here).
+            row["metadata"]["auto_capture"] = {
+                "state": "retry", "attempts": 1, "last_error": "OperationalError: database is locked", "next_at": clock_stamp(CLOCK_START),
+            }
+            self.service.repository.update_memory_candidate(row)
+            clock.now = CLOCK_START + timedelta(minutes=2)
+            beats: list[int] = []
+            real_maintenance = self.service.hook_maintenance
+
+            def maintenance_then_stop() -> None:
+                beats.append(1)
+                real_maintenance()
+                if len(beats) >= 2:  # the start-up call, then the one after the first sweep
+                    self.service._chat_session_stop.set()  # noqa: SLF001
+
+            with mock.patch.object(self.service, "hook_maintenance", side_effect=maintenance_then_stop):
+                self.service._chat_session_idle_loop(initial_delay_s=0, interval_s=0)  # noqa: SLF001
+            self.service._chat_session_stop.clear()  # noqa: SLF001
+        self.assertEqual(len(live_atoms(self.service, project)), 1, "one sweep of the idle loop retried the due row")
+        self.assertEqual(self._only_row(project)["status"], "promoted")
+
+    @staticmethod
+    def _retry_row(project: str, fact: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "id": f"retry-{project}", "project_id": project, "source_type": "mcp", "source_ref": "chat-r", "status": "candidate",
+            "label": f"MCP fact: {fact[:72]}", "type": "Decision", "scope": "project", "confidence": 0.9,
+            "text": f"Durable fact captured from an MCP agent turn (not a full transcript).\n\n{fact}",
+            "metadata": {
+                "template": "mcp_turn_atom", "kind": "project", "fact_key": fact, "capture_mode": "auto",
+                "auto_capture": {"state": "retry", "attempts": 1, "last_error": "OperationalError: database is locked", "next_at": clock_stamp(CLOCK_START)},
+            },
+            **extra,
+        }
+
+    @staticmethod
+    def _plain_row(project: str, fact: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "id": f"plain-{project}", "project_id": project, "source_type": "chat", "source_ref": "chat-p", "status": "candidate",
+            "label": f"Chat fact: {fact[:72]}", "type": "Decision", "scope": "project", "confidence": 0.9,
+            "text": f"Durable fact extracted from Ask (not a full transcript).\n\n{fact}",
+            "metadata": {"template": "chat_session_atom", "kind": "project", "fact_key": fact},
+            **extra,
+        }
+
+    def test_a_row_waiting_for_a_retry_is_not_listed_in_the_review_queue(self) -> None:
+        project = new_project()
+        self.service.repository.upsert_memory_candidate(self._retry_row(project, RATE_5000))
+        self.service.repository.upsert_memory_candidate(self._plain_row(project, REDIS))
+        listed = self.service.list_memory_candidates(project, status="candidate", limit=50)
+        self.assertEqual([item["id"] for item in listed["candidates"]], [f"plain-{project}"])
+        self.assertEqual(listed["filtered_total"], 1)
+
+    def test_the_ttl_sweep_does_not_reject_a_row_waiting_for_a_retry(self) -> None:
+        self.service.update_settings({"memory_lifecycle": {"chat_candidate_ttl_days": 1}})
+        project = new_project()
+        old = "2020-01-01T00:00:00Z"
+        self.service.repository.upsert_memory_candidate(self._retry_row(project, RATE_5000, created_at=old, updated_at=old))
+        self.service.repository.upsert_memory_candidate(self._plain_row(project, REDIS, created_at=old, updated_at=old))
+        swept = self.service.memory_lifecycle.expire_stale_chat_candidates(project)
+        self.assertEqual(swept["chat_candidates_expired"], 1, "only the ordinary stale candidate expires")
+        self.assertEqual(self.service.repository.get_memory_candidate(f"plain-{project}")["status"], "rejected")
+        waiting = self.service.repository.get_memory_candidate(f"retry-{project}")
+        self.assertEqual(waiting["status"], "candidate")
+        self.assertEqual(capture_state(waiting).get("state"), "retry")
+
+    def test_a_sweep_or_a_tag_write_never_overwrites_a_candidate_promoted_since_it_was_listed(self) -> None:
+        repository = self.service.repository
+        self.service.update_settings({"memory_lifecycle": {"chat_candidate_ttl_days": 1}})
+        project = new_project()
+        old = "2020-01-01T00:00:00Z"
+        repository.upsert_memory_candidate(self._plain_row(project, REDIS, created_at=old, updated_at=old))
+        memory = self.service.add_memory({"label": "Release train", "text": "Release trains leave every second Tuesday from the main branch.", "type": "Decision", "project_id": project})
+        repository.upsert_memory_candidate({
+            "id": f"tag-{project}", "project_id": project, "source_type": "docs", "source_ref": "a.md", "label": "Release train", "type": "Decision",
+            "scope": "project", "text": "Release trains leave every second Tuesday from the main branch.", "status": "candidate", "metadata": {},
+        })
+        stale = [item for item in repository.list_memory_candidates(project, "candidate", None)]
+        self.assertEqual(len(stale), 2)
+        for item in stale:  # another path (a person, the turn) accepts both after the listing
+            repository.transition_memory_candidate({**item, "status": "promoted", "promoted_node_id": memory["id"]}, expected="candidate")
+        decided = {item["id"]: dict(item) for item in stale}
+        with mock.patch.object(repository, "list_memory_candidates", return_value=stale):
+            swept = self.service.memory_lifecycle.expire_stale_chat_candidates(project)
+            tagged = self.service.ingestion_engine.refresh_candidate_duplicate_flags(project)
+        self.assertEqual((swept["chat_candidates_expired"], tagged), (0, 0))
+        for candidate_id in decided:
+            stored = repository.get_memory_candidate(candidate_id)
+            assert stored is not None
+            self.assertEqual(stored["status"], "promoted", candidate_id)
+            self.assertNotIn("expired_by_ttl", stored["metadata"])
+            self.assertFalse(stored["metadata"].get("duplicate"), "no stale duplicate tags are written over the decision")
+
+    # -- carried over from stage 2 -----------------------------------------------------------------------
+    def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
+        self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")
+        self.assertGreater(len(LONG_FACT_STAGING), 240)
+        control = new_project()
+        enqueue_atoms(self.service, [LONG_FACT_STAGING], project=control, chat="chat-1")
+        enqueue_atoms(self.service, [LONG_FACT_PRODUCTION], project=control, chat="chat-2")
+        self.assertEqual(len(live_atoms(self.service, control)), 2, "control: with no closed claim between them both are written")
+        for holder in ("duplicate", "undone"):
+            with self.subTest(claim_closed_as=holder):
+                project = new_project()
+                first, candidate = capture_one(self.service, project, LONG_FACT_STAGING, "chat-1")
+                if holder == "duplicate":
+                    enqueue_atoms(self.service, [LONG_FACT_STAGING], project=project, chat="chat-2")
+                    self.assertEqual(len(closed_for(self.service, project, "duplicate")), 1, "setup: the claim is held by a duplicate closure")
+                else:
+                    self._undo(candidate)
+                enqueue_atoms(self.service, [LONG_FACT_PRODUCTION], project=project, chat="chat-3")
+                written = [node for node in live_atoms(self.service, project) if node.text.endswith(LONG_FACT_PRODUCTION)]
+                self.assertEqual(len(written), 1, "the other statement is another claim")
+                self._assert_queue_empty(project)
+
+    # -- purge of decided rows ---------------------------------------------------------------------------
+    def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
+        """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
+        if kind == "low_confidence":
+            enqueue_atoms(self.service, [RATE_5000], project=project, confidence=0.5)
+            return closed_for(self.service, project, "low_confidence")[0]
+        if kind == "duplicate":
+            capture_one(self.service, project, RATE_5000, "chat-1")
+            enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-2")
+            return closed_for(self.service, project, "duplicate")[0]
+        _, candidate = capture_one(self.service, project, RATE_5000, "chat-1")
+        if kind == "undone":
+            self._undo(candidate)
+        return self.service.repository.get_memory_candidate(candidate["id"]) or candidate
+
+    def test_purge_deletes_auto_capture_rows_after_their_window_and_keeps_younger_ones(self) -> None:
+        # Windows: dropped atoms 30 days (candidate_rejected_purge_days); written and undone ones 90 (candidate_promoted_purge_days).
+        for kind, window in (("low_confidence", 30), ("duplicate", 30), ("written", 90), ("undone", 90)):
+            for age, expected_present in ((window - 10, True), (window + 1, False)):
+                with self.subTest(kind=kind, age_days=age):
+                    project = new_project()
+                    row = self._auto_row(project, kind)
+                    age_row(self.service, row["id"], age)
+                    self.service.memory_lifecycle.purge_memory_candidates(project, dry_run=False)
+                    self.assertEqual(self.service.repository.get_memory_candidate(row["id"]) is not None, expected_present)
+
+    def test_purge_keeps_an_old_decided_row_that_has_an_origin_key_and_no_auto_capture(self) -> None:
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project)
+        enqueue_atoms(self.service, [REDIS], project=project)
+        rejected_id, accepted_id = (item["id"] for item in sorted(queued_atoms(self.service, project), key=lambda item: item["label"]))
+        self.service.reject_memory_candidate(rejected_id, {"reason": "not durable"})
+        self.service.promote_memory_candidate(accepted_id)
+        no_origin = "cand-no-origin"
+        self.service.repository.upsert_memory_candidate({
+            "id": no_origin, "project_id": project, "source_type": "chat", "status": "rejected", "label": "old rejected",
+            "text": "old rejected candidate body", "source_ref": "r1", "rejected_at": clock_stamp(datetime.now(timezone.utc) - timedelta(days=400)),
+        })
+        for candidate_id in (rejected_id, accepted_id):
+            row = self.service.repository.get_memory_candidate(candidate_id)
+            self.assertIsNone(capture_state(row).get("outcome"), "premise: decided by a person, not by the auto policy")
+            age_row(self.service, candidate_id, 400)
+        self.service.memory_lifecycle.purge_memory_candidates(project, dry_run=False)
+        self.assertIsNone(self.service.repository.get_memory_candidate(no_origin), "control: a row without an origin key is purged")
+        for candidate_id in (rejected_id, accepted_id):
+            self.assertIsNotNone(self.service.repository.get_memory_candidate(candidate_id), "an origin row of a person's decision stays")
+
+    def test_an_undone_claim_is_captured_again_once_its_row_is_purged(self) -> None:
+        project = new_project()
+        _, candidate = capture_one(self.service, project, RATE_5000, "chat-1")
+        self._undo(candidate)
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-2")
+        self.assertEqual(live_atoms(self.service, project), [], "held while the undone row exists")
+        age_row(self.service, candidate["id"], 91)
+        self.service.memory_lifecycle.purge_memory_candidates(project, dry_run=False)
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-3")
+        self.assertEqual(len(live_atoms(self.service, project)), 1)
+
+
 class CallerProjectCaptureTests(unittest.TestCase):
     """Auto-accept runs the gate under the project the capture ran under."""
 
@@ -976,6 +1766,21 @@ class CallerProjectCaptureTests(unittest.TestCase):
         self.assertIn((new.id, old.id), supersedes_edges(service))
         self.assertEqual(queued_atoms(service, "project_b"), [])
 
+    def test_unbound_capture_of_a_global_fact_is_authored_by_the_candidates_project(self) -> None:
+        service = self.service
+        enqueue_atoms(service, [PREFERENCE], project="project_b", kind="user", node_type="Preference", caller=None)
+        first = atom_nodes(service)
+        self.assertEqual([(node.scope, node.author_project_id) for node in first], [("global", "project_b")])
+        candidate = candidates_of(service, "project_b", "promoted")[0]
+        self.assertIsNone(candidate["metadata"]["auto_accepted_by"], "no caller was bound")
+        # The next unbound turn of the same project changes the value: it owns the fact, so it replaces it.
+        changed = PREFERENCE.replace("5 short", "7 short")
+        enqueue_atoms(service, [changed], project="project_b", chat="chat-b2", kind="user", node_type="Preference", caller=None)
+        new = node_with(service, changed)
+        self.assertEqual([node.id for node in live_atoms(service)], [new.id])
+        self.assertIn((new.id, first[0].id), supersedes_edges(service))
+        self.assertEqual(queued_atoms(service, "project_b"), [])
+
     def test_capture_of_a_fact_another_project_stored_saves_nothing(self) -> None:
         # A user preference is a global (projectless) fact: project_b's copy is not project_a's.
         service = self.service
@@ -993,16 +1798,23 @@ class CallerProjectCaptureTests(unittest.TestCase):
         self.assertEqual(len(service.repository.list_nodes()), nodes_before)
         self.assertEqual(self._gate_view(node.id), snapshot)
 
-    def test_failed_auto_accept_stays_an_ordinary_review_candidate(self) -> None:
+    def test_failed_auto_accept_is_retried_and_never_reaches_the_review_queue(self) -> None:
+        # Stage 3 (section 7) replaces "left in review": a failed write waits hidden for a retry.
         service = self.service
         with mock.patch.object(service, "promote_memory_candidate", side_effect=ValueError("boom")):
             turn = service.capture_memory_turn(DECISION, project_id="project_a")
         self.assertEqual(turn["auto_accepted"], [])
-        self.assertEqual(len(turn["queued"]), 1)
-        candidate = service.repository.get_memory_candidate(turn["queued"][0]["id"])
-        self.assertEqual(candidate["status"], "candidate")
-        self.assertNotIn("auto_accepted", candidate["metadata"])
-        self.assertIn("candidate_created", self._statuses("project_a"))
+        rows = stored_rows(service, "project_a")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "candidate")
+        state = capture_state(rows[0])
+        self.assertEqual((state.get("state"), state.get("attempts")), ("retry", 1))
+        self.assertIn("ValueError", state.get("last_error", ""))
+        self.assertIn("boom", state.get("last_error", ""))
+        self.assertNotIn("auto_accepted", rows[0]["metadata"])
+        self.assertEqual(queued_atoms(service, "project_a"), [], "the Review Queue does not show it")
+        self.assertIn("retry_scheduled", self._statuses("project_a"))
+        self.assertNotIn("candidate_created", self._statuses("project_a"))
         self.assertNotIn("auto_accepted", self._statuses("project_a"))
 
     def test_failure_after_a_written_auto_accept_keeps_it_undoable(self) -> None:
@@ -1024,8 +1836,11 @@ class CallerProjectCaptureTests(unittest.TestCase):
         foreign = service.repository.add_node("Decision", "Branching", "shared", DECISION, None, author_project_id="project_b")
         candidate["promoted_node_id"] = foreign.id
         service.repository.update_memory_candidate(candidate)
-        undone = service.undo_auto_capture({"candidate_id": candidate["id"]})
-        self.assertEqual(undone["candidate"]["status"], "rejected")
+        before = world(service)
+        # Stage 3 (section 8): a node the effective owner does not own is a refusal, not a rejected candidate.
+        with self.assertRaises(ValueError):
+            service.undo_auto_capture({"candidate_id": candidate["id"]})
+        self.assertEqual(world(service), before)
         self.assertEqual(service.repository.get_node(foreign.id).status, "active")
 
     def test_undo_of_an_unbound_capture_archives_the_node_as_before(self) -> None:
@@ -1034,7 +1849,8 @@ class CallerProjectCaptureTests(unittest.TestCase):
         candidate = service.repository.get_memory_candidate(turn["auto_accepted"][0]["id"])
         self.assertEqual(candidate["project_id"], "architectos")
         node = service.repository.get_node(candidate["promoted_node_id"])
-        self.assertEqual((node.scope, node.author_project_id), ("global", None))
+        # An unbound capture authors its global fact as the candidate's project (it owns the node), yet records no caller.
+        self.assertEqual((node.scope, node.author_project_id), ("global", "architectos"))
         undone = service.undo_auto_capture({"candidate_id": candidate["id"]})
         self.assertEqual(undone["candidate"]["status"], "rejected")
         self.assertEqual(service.repository.get_node(node.id).status, "archived")

@@ -17,6 +17,7 @@ from .candidate_identity import (
     AUTO_CAPTURE_MODE,
     AUTO_CAPTURE_OPEN_OUTCOMES,
     CHAT_DUMP_TEMPLATE,
+    CHAT_FACT_BOILERPLATE_PREFIXES,
     CHAT_KEEPER_TEMPLATES,
     FACT_ATOM_TEMPLATES,
     auto_capture_outcome,
@@ -89,14 +90,6 @@ DUPLICATE_STOPWORDS = {
     "granola", "meeting", "meetings", "attendees", "attendee", "creator", "note",
     "notes", "date", "gmt", "utc", "gmail.com", "summary", "action", "items",
 } | RU_STOPWORDS
-
-CHAT_FACT_BOILERPLATE_PREFIXES = (
-    "Durable fact extracted from a finished chat (not a full transcript).",
-    "Durable fact extracted from Ask (not a full transcript).",
-    "Durable fact captured from an MCP agent turn (not a full transcript).",
-    "Durable fact extracted from chat (not a full transcript).",
-)
-
 
 def _strip_chat_fact_boilerplate(text: str) -> str:
     stripped = (text or "").strip()

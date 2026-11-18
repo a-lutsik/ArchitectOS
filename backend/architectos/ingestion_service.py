@@ -1077,6 +1077,8 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
         payload: dict[str, Any],
         decision: DedupDecision | None = None,
         caller_project_id: str | None = None,
+        *,
+        candidate_id: str = "",
     ) -> dict[str, Any]:
         """Fold a re-added (``duplicate``) or fuller (``enrich``) fact into a stored node.
 
@@ -1085,7 +1087,9 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
         stored text with the fuller incoming one (the old text goes into the
         event). Logs a ``dedup`` event that ``undo_memory_dedup`` can reverse
         and returns the surviving node marked ``dedup_merged`` so callers can
-        tell no new node was created.
+        tell no new node was created. A fold of an auto-captured ``candidate_id``
+        runs in the caller's transaction and records its event with the
+        candidate id, not best-effort: undo needs that event.
         """
         decision = decision or DedupDecision(
             "duplicate", target_id=existing.id, target_label=str(existing.label or ""), score=1.0,
@@ -1127,7 +1131,13 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             details.update({"type_from": previous_type, "type_to": existing.type})
         if existing.text != previous_text:
             details["previous_text"] = previous_text
-        event_id = self._record_dedup_event(existing.id, payload, details)
+        if candidate_id:
+            event = self.repository.record_memory_event(
+                existing.id, "dedup", actor=str(payload.get("source") or "ui"), details={**details, "candidate_id": candidate_id},
+            )
+            event_id = str(event["id"])
+        else:
+            event_id = self._record_dedup_event(existing.id, payload, details)
         try:
             self.memory_lifecycle.refresh_nodes([existing.id], "dedup")
         except Exception as exc:  # lifecycle bump is best-effort
@@ -1158,6 +1168,11 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             raise ValueError("dedup event not found")
         details = dict(event.get("details") or {})
         action = str(details.get("action") or "")
+        candidate_id = str(details.get("candidate_id") or "")
+        candidate = self.repository.get_memory_candidate(candidate_id) if candidate_id else None
+        if candidate is not None and dict(candidate.get("metadata") or {}).get("auto_accepted"):
+            # A replacement or fold of the auto capture policy has one undo: its candidate's.
+            return self.undo_auto_capture({"candidate_id": candidate_id})
         node = self.repository.get_node(str(event.get("node_id") or ""))
         if node is None:
             raise ValueError("memory not found")
@@ -1167,17 +1182,7 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             raise ValueError("dedup event already undone")
         restored: dict[str, Any] | None = None
         if action in {"duplicate", "enrich"}:
-            if "previous_text" in details:
-                incoming_text = str(dict(details.get("incoming") or {}).get("text") or "")
-                if node.text != incoming_text:
-                    raise ValueError("memory text changed since the merge; undo it manually")
-                node.text = str(details["previous_text"])
-                meta["dedup_enrichments"] = max(0, int(meta.get("dedup_enrichments") or 0) - 1)
-            meta["dedup_hits"] = max(0, int(meta.get("dedup_hits") or 0) - 1)
-            type_from = str(details.get("type_from") or "")
-            if type_from and node.type == details.get("type_to"):
-                node.type = type_from
-                meta.pop("dedup_type_from", None)
+            self._revert_fold(node, meta, details)
         elif action in {"update", "conflict"}:
             edge_id = str(details.get("edge_id") or "")
             if edge_id:
@@ -1218,6 +1223,24 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
         except Exception as exc:  # history is best-effort
             _LOG.warning("dedup undo event skipped: %s", exc)
         return {"event_id": event_id, "action": action, "memory": node.to_dict(), "restored": restored}
+
+    @staticmethod
+    def _revert_fold(node: MemoryNode, meta: dict[str, Any], details: dict[str, Any]) -> None:
+        """Take a ``duplicate``/``enrich`` fold back out of ``node`` (text, hits, type) into ``meta``.
+
+        Refused (ValueError) when the node's text changed since the fold.
+        """
+        if "previous_text" in details:
+            incoming_text = str(dict(details.get("incoming") or {}).get("text") or "")
+            if node.text != incoming_text:
+                raise ValueError("memory text changed since the merge; undo it manually")
+            node.text = str(details["previous_text"])
+            meta["dedup_enrichments"] = max(0, int(meta.get("dedup_enrichments") or 0) - 1)
+        meta["dedup_hits"] = max(0, int(meta.get("dedup_hits") or 0) - 1)
+        type_from = str(details.get("type_from") or "")
+        if type_from and node.type == details.get("type_to"):
+            node.type = type_from
+            meta.pop("dedup_type_from", None)
 
     def _memory_project_id_for_scope(self, scope: str, project_id: str | None) -> str | None:
         normalized = str(scope or "project")

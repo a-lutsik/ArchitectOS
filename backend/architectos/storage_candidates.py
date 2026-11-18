@@ -24,6 +24,9 @@ from .models import stable_id, utc_now
 _LOG = logging.getLogger(__name__)
 
 
+_RETRY_STATE = "json_extract(payload, '$.metadata.auto_capture.state')"
+
+
 class CandidateStatusChanged(ValueError):
     """A candidate status change found the row no longer in the expected status (decided by another path)."""
 
@@ -170,6 +173,17 @@ class StorageCandidatesMixin:
                 return item
         return None
 
+    def list_auto_capture_retries(self, due_at: str, limit: int) -> list[dict[str, Any]]:
+        """Auto-capture atoms waiting for a retry whose ``next_at`` is at or before ``due_at``, earliest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload FROM memory_candidates WHERE status = 'candidate' AND {_RETRY_STATE} = 'retry' "
+                "AND json_extract(payload, '$.metadata.auto_capture.next_at') <= ? "
+                "ORDER BY json_extract(payload, '$.metadata.auto_capture.next_at'), id LIMIT ?",
+                (due_at, int(limit)),
+            ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
     def get_memory_candidate(self, candidate_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT payload FROM memory_candidates WHERE id = ?", (candidate_id,)).fetchone()
@@ -198,6 +212,9 @@ class StorageCandidatesMixin:
         if status:
             clauses.append("status = ?")
             params.append(status)
+        if status == "candidate":
+            # An auto-capture atom waiting for a retry of its write is no Review card.
+            clauses.append(f"{_RETRY_STATE} IS NOT 'retry'")
         if source_type:
             # Prefer payload.source_type — that is what the review UI displays.
             clauses.append(
@@ -355,6 +372,11 @@ class StorageCandidatesMixin:
             for row in rows:
                 key = str(row["status"] or "")
                 counts[key] = int(row["n"] or 0)
+            retry_sql = f"SELECT COUNT(*) AS n FROM memory_candidates WHERE status = 'candidate' AND {_RETRY_STATE} = 'retry'"
+            if project_id:
+                retry_sql += " AND project_id = ?"
+            # Rows waiting for an auto-capture retry are not pending review.
+            counts["candidate"] -= int(conn.execute(retry_sql, tuple(params)).fetchone()["n"] or 0)
             dup_sql = (
                 "SELECT COUNT(*) AS n FROM memory_candidates "
                 "WHERE status = 'candidate' "

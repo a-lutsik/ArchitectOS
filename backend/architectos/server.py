@@ -12,6 +12,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
+from .chat_session_service import UndoOrderConflict
 from .config import ACCESS_LOG, DEFAULT_HOST, DEFAULT_PORT
 from .paths import resolve_frontend_root, resolve_project_root
 from .service import ArchitectOSService
@@ -183,6 +184,9 @@ class ArchitectOSHandler(SimpleHTTPRequestHandler):
             super().log_message(format, *args)
 
     def _error(self, exc: Exception) -> None:
+        if isinstance(exc, UndoOrderConflict):
+            self._json({"error": str(exc), "type": exc.__class__.__name__}, HTTPStatus.CONFLICT)
+            return
         if isinstance(exc, ValueError):
             self._json({"error": str(exc), "type": exc.__class__.__name__}, HTTPStatus.BAD_REQUEST)
             return
