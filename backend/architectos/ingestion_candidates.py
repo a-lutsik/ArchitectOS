@@ -18,7 +18,7 @@ _LOG = logging.getLogger(__name__)
 
 
 class DedupTargetChanged(RuntimeError):
-    """The node an auto capture replaces or folds into changed after the gate judged it."""
+    """What the gate judged for an auto capture changed before the write: its target, or a twin was written."""
 
 
 class IngestionCandidatesMixin:
@@ -208,6 +208,8 @@ class IngestionCandidatesMixin:
         # own node at that id is rewritten in place, a node it does not own never is.
         with self.repository.transaction():
             replaced = self._locked_dedup_target(decision, owner) if auto_capture is not None and decision.action == "update" else None
+            if auto_capture is not None and self.memory_dedup_settings()["mode"] != "off":
+                self._refuse_written_twin(node_label, node_text, node_type, node_scope, node_project, owner)
             if author is not None:
                 id_salt = self._caller_id_salt(
                     node_type, node_label, node_scope, node_project, interface_id, node_text, author,
@@ -284,6 +286,19 @@ class IngestionCandidatesMixin:
             _LOG.info("dedup %s target %s changed since the gate judged it (project=%s); write rolled back", decision.action, decision.target_id, owner)
             raise DedupTargetChanged(decision.target_id)
         return target
+
+    def _refuse_written_twin(self, label: str, text: str, node_type: str, scope: str, project_id: str | None, owner: str) -> None:
+        """Inside the write transaction: an owned live atom stating this very fact means a concurrent capture wrote it.
+
+        ``DedupTargetChanged`` rolls the write back; the gate, run again, drops the atom as its duplicate.
+        """
+        twins = [
+            node_id for node_id in self.memory_dedup.same_statement_ids(label, text, node_type, scope, project_id)
+            if (twin := self.repository.get_node(node_id)) is not None and owned_by(twin, owner)
+        ]
+        if twins:
+            _LOG.info("auto capture found node %s with the same statement written since the gate (project=%s); write rolled back", twins[0], owner)
+            raise DedupTargetChanged(twins[0])
 
     def _supersede_in_transaction(
         self, node: MemoryNode, old: MemoryNode, decision: DedupDecision, candidate_id: str

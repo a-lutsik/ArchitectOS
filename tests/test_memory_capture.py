@@ -1590,6 +1590,52 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual([(node.metadata.get("template"), node.text.endswith(RATE_5000)) for node in live], [("chat_session_atom", True)])
         self._assert_queue_empty(project)
 
+    def test_two_concurrent_captures_of_one_new_fact_write_one_node(self) -> None:
+        project = new_project()
+        service = self.service
+        real_gate = service._gate_decision  # noqa: SLF001
+        both_decided = threading.Barrier(2)
+        waited = threading.local()
+        raced: list[str] = []
+        errors: list[BaseException] = []
+
+        def gate_then_wait(*args: Any, **kwargs: Any) -> Any:
+            decided = real_gate(*args, **kwargs)
+            if not getattr(waited, "done", False):
+                waited.done = True
+                try:
+                    both_decided.wait(timeout=2)  # both took "new" before either wrote
+                    raced.append(decided[0].action)
+                except threading.BrokenBarrierError:
+                    pass
+            return decided
+
+        def capture(chat: str) -> None:
+            try:
+                enqueue_atoms(service, [RATE_5000], project=project, chat=chat)
+            except BaseException as exc:  # noqa: BLE001 - reported by the main thread
+                errors.append(exc)
+
+        with mock.patch.object(service, "_gate_decision", side_effect=gate_then_wait):
+            threads = [threading.Thread(target=capture, args=(chat,)) for chat in ("chat-1", "chat-2")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual(raced, ["new", "new"], "premise: both writers judged the fact new")
+        self.assertEqual(len(live_atoms(self.service, project)), 1, "one fact, one node")
+        self.assertEqual(len(closed_for(self.service, project, "duplicate")), 1)
+        self.assertEqual([row for row in stored_rows(self.service, project) if row["status"] == "candidate"], [])
+
+    def test_with_the_dedup_gate_off_a_repeat_is_written_again(self) -> None:
+        self.service.update_settings({"memory_dedup": {"mode": "off"}})
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-1")
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-2")
+        self.assertEqual(len(live_atoms(self.service, project)), 2, "no gate: nothing is judged a repeat")
+        self.assertEqual([row for row in stored_rows(self.service, project) if row["status"] != "promoted"], [])
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")

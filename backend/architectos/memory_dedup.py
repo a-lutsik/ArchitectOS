@@ -645,6 +645,17 @@ class MemoryDedupGate:
                 best_rank = rank
         return best
 
+    def same_statement_ids(self, label: str, text: str, node_type: str, scope: str, project_id: str | None) -> list[str]:
+        """Indexed atoms that state exactly this atom's statement (zero edit); [] for any other text."""
+        incoming = incoming_features(label, text)
+        if not incoming.template:
+            return []
+        return [
+            str(row["node_id"])
+            for row in self.repository.dedup_subject_rows(scope, project_id, subject_key(incoming))
+            if self.type_matches(str(row["node_type"]), node_type) and features_from_json(str(row["features"])).template == incoming.template
+        ]
+
     def near_score(self, incoming: FactFeatures, existing: FactFeatures) -> float:
         left, right = incoming.stems, existing.stems
         if not left or not right:
