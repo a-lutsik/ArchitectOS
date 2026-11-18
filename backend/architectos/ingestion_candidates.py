@@ -269,7 +269,7 @@ class IngestionCandidatesMixin:
         """Re-read, inside the write transaction, the node an auto capture replaces or folds into.
 
         It must still be the active head ``owner`` owns, with the text the gate judged
-        (``details["target_hash"]``); otherwise ``DedupTargetChanged`` rolls the write back.
+        (``decision.target_hash``); otherwise ``DedupTargetChanged`` rolls the write back.
         """
         target = self.repository.get_node(decision.target_id)
         meta = dict(target.metadata or {}) if target is not None else {}
@@ -279,7 +279,7 @@ class IngestionCandidatesMixin:
             or not owned_by(target, owner)
             or meta.get("invalid_at")
             or meta.get("superseded_by")
-            or source_hash(str(target.label or ""), str(target.text or "")) != decision.details.get("target_hash")
+            or source_hash(str(target.label or ""), str(target.text or "")) != decision.target_hash
         ):
             _LOG.info("dedup %s target %s changed since the gate judged it (project=%s); write rolled back", decision.action, decision.target_id, owner)
             raise DedupTargetChanged(decision.target_id)

@@ -378,7 +378,7 @@ class StorageDedupMixin:
         with self._connect() as conn:  # type: ignore[attr-defined]
             rows = conn.execute(
                 """
-                SELECT node_id, node_type, label, features, version FROM memory_dedup_index
+                SELECT node_id, node_type, label, source_hash, features, version FROM memory_dedup_index
                 WHERE scope = ? AND project_key = ? AND subject = ?
                 ORDER BY node_id
                 """,
@@ -405,7 +405,7 @@ class StorageDedupMixin:
         with self._connect() as conn:  # type: ignore[attr-defined]
             rows = conn.execute(
                 f"""
-                SELECT i.node_id, i.node_type, i.label, i.features, i.version, hits.shared
+                SELECT i.node_id, i.node_type, i.label, i.source_hash, i.features, i.version, hits.shared
                 FROM (
                     SELECT node_id, count(*) AS shared FROM memory_dedup_stems
                     WHERE scope = ? AND project_key = ? AND stem IN ({placeholders})
@@ -430,7 +430,7 @@ class StorageDedupMixin:
         placeholders = ", ".join("?" for _ in ids)
         with self._connect() as conn:  # type: ignore[attr-defined]
             rows = conn.execute(
-                f"SELECT node_id, node_type, label, scope, project_key, features, version FROM memory_dedup_index "
+                f"SELECT node_id, node_type, label, scope, project_key, source_hash, features, version FROM memory_dedup_index "
                 f"WHERE node_id IN ({placeholders}) ORDER BY node_id",
                 ids,
             ).fetchall()

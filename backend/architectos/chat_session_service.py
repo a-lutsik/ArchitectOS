@@ -29,7 +29,7 @@ from .chat_memory import (
 from .ingestion_candidates import DedupTargetChanged
 from .mcp_server import MCP_BIND_FILENAME, read_mcp_bind_project_id
 from .memory_capture import annotate_fact, auto_threshold, filter_facts_for_policy
-from .memory_dedup import replacement_allowed, source_hash
+from .memory_dedup import replacement_allowed
 from .models import MemoryNode, owned_by, stable_id, utc_now
 from .storage_candidates import CandidateStatusChanged
 from .usage import estimate_tokens_from_text
@@ -1214,7 +1214,6 @@ class ChatSessionServiceMixin:
                 decision = self._dedup_suggestion(decision)
                 outcome = "beside"
             else:
-                decision.details = {**decision.details, "target_hash": source_hash(str(target.label or ""), str(target.text or ""))}
                 outcome = "replaced" if decision.action == "update" else "folded"
         elif decision.near_id and (suggested or decision.near_score >= self.memory_dedup.NEAR_DUPLICATE_SIMILARITY):
             outcome = "beside"

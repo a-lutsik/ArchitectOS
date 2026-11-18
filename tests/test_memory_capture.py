@@ -1547,6 +1547,34 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual([item.id for item in node], [rows[0]["promoted_node_id"]])
         self.assertEqual(self.service.undo_auto_capture({"candidate_id": rows[0]["id"]})["memory"]["status"], "archived")
 
+    def test_a_target_edited_while_the_judge_answers_is_judged_again(self) -> None:
+        # The fold must apply to the text the gate judged: an edit between the verdict and the write re-runs the gate.
+        project = new_project()
+        self.service.update_settings({"memory_dedup": {"llm_judge": True}})
+        node, _ = capture_one(self.service, project, FOLD_A[0], "chat-1")
+        edited = f"{node.text} (edited by a person)"
+        judged: list[str] = []
+
+        def judge_while_a_person_edits(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            current = self.service.repository.get_node(node.id)
+            assert current is not None
+            judged.append(current.text)
+            if len(judged) == 1:
+                current.text = edited
+                self.service.repository.upsert_node(current)
+            return {"action": "enrich", "confidence": 0.9, "reason": "adds detail", "provider": "test"}
+
+        with (
+            mock.patch.object(self.service, "_semantic_dedup_scores", return_value={node.id: 0.9}),
+            mock.patch.object(self.service, "_judge_dedup_pair", side_effect=judge_while_a_person_edits),
+        ):
+            enqueue_atoms(self.service, [FOLD_A[1]], project=project, chat="chat-2")
+        self.assertEqual(judged, [node.text, edited], "the changed target goes through the gate once more")
+        folded = [item for item in candidates_of(self.service, project, "promoted") if item["metadata"].get("dedup_merged")]
+        self.assertEqual(len(folded), 1)
+        event = self.service.repository.get_memory_event(folded[0]["metadata"]["auto_fold_event_id"])
+        self.assertEqual(event["details"].get("previous_text"), edited, "the fold applies to the text the second gate judged")
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")

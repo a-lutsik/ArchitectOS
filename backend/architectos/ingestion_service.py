@@ -756,6 +756,7 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                             "lexical": round(candidate["lexical"], 3),
                             "cosine": round(candidate["cosine"], 3),
                         },
+                        target_hash=candidate["source_hash"],
                     )
                     if caller_project_id is None or self._foreign_dedup_target(judged, caller_project_id) is None:
                         return judged
