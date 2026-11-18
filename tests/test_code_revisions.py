@@ -313,6 +313,25 @@ class CodeRevisionIngestTests(unittest.TestCase):
                 [(edge.source, edge.target) for edge in service.repository.list_edges() if edge.type == "SUPERSEDES"],
             )
 
+    def test_auto_promote_of_a_revision_never_overwrites_a_decision_taken_since_the_listing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ArchitectOSService(Path(tmp))
+            old = self._promote_code(service, OLD_AUTH)
+            meta = build_content_metadata(NEW_AUTH_SIGNATURE, ".py")
+            candidate = {
+                "id": "cand-sig-decided", "project_id": "architectos", "source_type": "code", "source_ref": "auth.py",
+                "label": "Code: auth.py", "type": "Artifact", "scope": "project", "text": "Code file auth.py", "confidence": 0.7,
+                "metadata": {"path": "auth.py", "extension": ".py", "template": "generic", "source_text": NEW_AUTH_SIGNATURE, **meta},
+            }
+            stale = service.repository.upsert_memory_candidate(service.ingestion_engine.prepare_candidates("architectos", [candidate], 1)[0])
+            self.assertTrue(stale["metadata"].get("revision"), "setup: a revision of the stored file")
+            # A person rejects the card after the ingest listed it, before the auto-promote reaches it.
+            service.reject_memory_candidate(str(stale["id"]), {"reason": "not now"})
+            service._auto_promote_code_revisions("architectos", [stale])  # noqa: SLF001
+            stored = service.repository.get_memory_candidate(str(stale["id"]))
+            self.assertEqual((stored["status"], stored["reject_reason"]), ("rejected", "not now"))
+            self.assertFalse(service.repository.get_node(old["id"]).metadata.get("invalid_at"), "nothing was superseded")
+
     def test_fact_same_subject_different_claim_is_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             service = ArchitectOSService(Path(tmp))

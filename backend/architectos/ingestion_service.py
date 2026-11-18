@@ -322,7 +322,8 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             try:
                 meta["auto_accepted"] = True
                 candidate["metadata"] = meta
-                self.repository.update_memory_candidate(candidate)
+                # Not over a decision another path took since the ingest listed the candidate.
+                self.repository.transition_memory_candidate(candidate, expected="candidate")
                 result = self.promote_memory_candidate(cid, refresh_duplicates=False)
                 memory = result.get("memory")
                 if memory and memory.get("id"):
