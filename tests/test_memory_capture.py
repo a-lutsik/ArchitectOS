@@ -1575,6 +1575,21 @@ class CapturePolicyServiceTests(unittest.TestCase):
         event = self.service.repository.get_memory_event(folded[0]["metadata"]["auto_fold_event_id"])
         self.assertEqual(event["details"].get("previous_text"), edited, "the fold applies to the text the second gate judged")
 
+    def test_an_ask_fact_already_seen_as_mcp_still_reaches_the_gate(self) -> None:
+        # MCP wrote X, then Y replaced it; an Ask session restating X must be judged, not skipped as "already MCP".
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project, template="mcp_turn_atom", chat="turn-1")
+        enqueue_atoms(self.service, [RATE_9000], project=project, template="mcp_turn_atom", chat="turn-2")
+        self.assertEqual([node.text.endswith(RATE_9000) for node in live_atoms(self.service, project)], [True], "setup: Y replaced X")
+        chat = self.service.post_chat_message({"project_id": project, "message": RATE_5000, "provider_id": "local-memory"})
+        fact = {"text": RATE_5000, "type": "Decision", "kind": "project", "confidence": 0.9, "source": "user_statement"}
+        summary = {"has_facts": True, "facts": [fact], "text": f"Session summary: {RATE_5000}", "type": "Decision", "confidence": 0.9}
+        with mock.patch.object(self.service, "_summarize_chat_session", return_value=summary):
+            self.service.finalize_chat_session(chat["chat"]["id"], force=True, trigger="manual")
+        live = live_atoms(self.service, project)
+        self.assertEqual([(node.metadata.get("template"), node.text.endswith(RATE_5000)) for node in live], [("chat_session_atom", True)])
+        self._assert_queue_empty(project)
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")

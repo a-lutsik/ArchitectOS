@@ -146,7 +146,9 @@ class ChatSessionServiceMixin:
                 return {"chat": chat, "candidate": None, "skipped": True, "reason": "no_durable_facts", "summary": summary}
 
             facts = list(summary.get("facts") or [])
-            skip_ask_card = self._facts_already_captured_as_mcp(actual_project_id, facts)
+            # In auto the dedup gate drops what MCP already stored; skipping by origin would also skip
+            # a fact whose MCP node was replaced since.
+            skip_ask_card = policy["mode"] != AUTO_CAPTURE_MODE and self._facts_already_captured_as_mcp(actual_project_id, facts)
             saved = None
             atoms: list[dict[str, Any]] = []
             # mode=off: the session still closes with a context-only summary,
