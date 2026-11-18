@@ -22,6 +22,7 @@ from .chat_memory import (
 )
 from .models import utc_now
 from .storage import SQLiteMemoryRepository
+from .storage_candidates import CandidateStatusChanged
 
 DEFAULT_MEMORY_LIFECYCLE = {
     "enabled": True,
@@ -244,22 +245,30 @@ class MemoryLifecycleEngine:
             age_days = max(0, int((now - then).total_seconds() // 86400))
             if age_days < ttl_days:
                 continue
+            if not dry_run:
+                candidate["status"] = "rejected"
+                candidate["rejected_at"] = utc_now()
+                candidate["reject_reason"] = f"Auto-expired chat candidate after {ttl_days} day(s)"
+                meta["expired_by_ttl"] = True
+                candidate["metadata"] = meta
+                try:
+                    self.repository.transition_memory_candidate(candidate, expected="candidate")
+                except CandidateStatusChanged:
+                    # Accepted, rejected or auto-captured since the listing: not expired.
+                    continue
             expired += 1
-            if dry_run:
-                continue
-            candidate["status"] = "rejected"
-            candidate["rejected_at"] = utc_now()
-            candidate["reject_reason"] = f"Auto-expired chat candidate after {ttl_days} day(s)"
-            meta["expired_by_ttl"] = True
-            candidate["metadata"] = meta
-            self.repository.update_memory_candidate(candidate)
         return {"chat_candidates_expired": expired, "chat_candidate_ttl_days": ttl_days}
 
     def purge_memory_candidates(self, project_id: str | None = None, dry_run: bool = False) -> dict[str, Any]:
         """Hard-delete decided candidates past their retention window.
 
         Rejected candidates are dead weight after 30 days; promoted ones live on
-        as memory nodes, so the queue row is purged after 90 days.
+        as memory nodes, so the queue row is purged after 90 days. Rows with an
+        origin key stay (they keep an accepted or rejected origin out of review),
+        except the rows of the ``auto`` capture policy (``metadata.auto_capture``):
+        a dropped atom goes after the rejected window, a written one after the
+        promoted window, and so does an undone one (its claim stays held until then);
+        an auto-written fact can no longer be undone once its row is gone.
         """
         settings = self.settings()
         windows = {
@@ -274,12 +283,17 @@ class MemoryLifecycleEngine:
                 continue
             decided_key = "rejected_at" if status == "rejected" else "promoted_at"
             for candidate in self.repository.list_memory_candidates(project_id, status, None):
-                if candidate_origin_key(candidate):
+                meta = dict(candidate.get("metadata") or {})
+                auto = bool(meta.get("auto_capture"))
+                if candidate_origin_key(candidate) and not auto:
+                    continue
+                window = windows["promoted"] if auto and meta.get("auto_capture_undone") else days
+                if window <= 0:
                     continue
                 raw = str(candidate.get(decided_key) or candidate.get("updated_at") or candidate.get("created_at") or "")
                 then = self._parse_time(raw) if raw else now
                 age_days = max(0, int((now - then).total_seconds() // 86400))
-                if age_days < days:
+                if age_days < window:
                     continue
                 purged += 1
                 if len(items) < 100:

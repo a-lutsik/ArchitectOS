@@ -7,10 +7,25 @@ inherits ``StorageCandidatesMixin``.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
+from uuid import uuid4
 
-from .candidate_identity import candidate_origin_key
+from .candidate_identity import (
+    AUTO_CAPTURE_HOLDING_OUTCOMES,
+    AUTO_CAPTURE_MODE,
+    AUTO_CAPTURE_OPEN_OUTCOMES,
+    auto_capture_outcome,
+    candidate_claim_key,
+    candidate_origin_key,
+)
 from .models import stable_id, utc_now
+
+_LOG = logging.getLogger(__name__)
+
+
+class CandidateStatusChanged(ValueError):
+    """A candidate status change found the row no longer in the expected status (decided by another path)."""
 
 
 def _sanitize_text(value: str) -> tuple[str, bool]:
@@ -50,11 +65,21 @@ class StorageCandidatesMixin:
             candidate["metadata"] = metadata
         candidate.setdefault("id", stable_id("candidate", candidate["project_id"], candidate["source_type"], candidate["source_ref"], candidate["label"]))
         existing = self.get_memory_candidate(candidate["id"])
-        if not existing and origin_key:
+        incoming_meta = dict(candidate.get("metadata") or {})
+        if incoming_meta.get("capture_mode") == AUTO_CAPTURE_MODE:
+            # An auto-capture atom is judged by the dedup gate: only a row that settled the same
+            # claim keeps it out, never a decided row of the same origin or subject.
+            holder = self._claim_holder(str(candidate["project_id"]), candidate_claim_key(candidate))
+            if holder is not None:
+                return holder
+            if existing and existing.get("status") in {"promoted", "rejected"}:
+                # The same fact of the same turn again: the decided row keeps its audit, this capture gets its own.
+                candidate["id"] = stable_id("candidate", str(candidate["project_id"]), existing["id"], uuid4().hex)
+                existing = None
+        elif not existing and origin_key:
             existing = self.find_memory_candidate_by_origin(str(candidate["project_id"]), origin_key)
             if existing and existing.get("id"):
                 candidate["id"] = existing["id"]
-        incoming_meta = dict(candidate.get("metadata") or {})
         if existing and existing.get("status") in {"promoted", "rejected"} and candidate.get("status") == "candidate":
             # Sticky origins normally stay decided. Revisions (significant content
             # change) must open a fresh review card instead of returning the old one.
@@ -104,6 +129,7 @@ class StorageCandidatesMixin:
         return candidate
 
     def find_memory_candidate_by_origin(self, project_id: str, origin_key: str) -> dict[str, Any] | None:
+        """The decided candidate of an origin (else a pending one); auto-capture closures that settle nothing are skipped."""
         key = str(origin_key or "").strip()
         if not key:
             return None
@@ -112,10 +138,37 @@ class StorageCandidatesMixin:
             if candidate_origin_key(item) != key:
                 continue
             if item.get("status") in {"promoted", "rejected"}:
+                if auto_capture_outcome(item) in AUTO_CAPTURE_OPEN_OUTCOMES:
+                    continue
                 return item
             if pending is None:
                 pending = item
         return pending
+
+    def _claim_holder(self, project_id: str, claim: str) -> dict[str, Any] | None:
+        """A rejected candidate that keeps ``claim`` out of auto capture, or None.
+
+        A person's reject and an undone auto capture hold the claim for good (until
+        purged); a ``duplicate`` or ``held`` closure only while its target is an active,
+        current node. Other auto-capture closures and TTL expiry hold nothing.
+        """
+        if not claim:
+            return None
+        for item in self.list_memory_candidates(project_id, "rejected", None):
+            if candidate_claim_key(item) != claim:
+                continue
+            meta = dict(item.get("metadata") or {})
+            outcome = auto_capture_outcome(item)
+            if meta.get("auto_capture_undone"):
+                return item
+            if outcome in AUTO_CAPTURE_HOLDING_OUTCOMES or (not outcome and meta.get("dedup_held_by")):
+                target = self.get_node(str(dict(meta.get("auto_capture") or {}).get("target_id") or meta.get("dedup_held_by") or ""))
+                if target is not None and target.status == "active" and not dict(target.metadata or {}).get("invalid_at"):
+                    return item
+                continue
+            if not outcome and not meta.get("expired_by_ttl"):
+                return item
+        return None
 
     def get_memory_candidate(self, candidate_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -358,6 +411,27 @@ class StorageCandidatesMixin:
             "revision": revisions,
             "total": int(counts.get("candidate") or 0) + int(counts.get("promoted") or 0) + int(counts.get("rejected") or 0),
         }
+
+    def transition_memory_candidate(self, candidate: dict[str, Any], *, expected: str) -> dict[str, Any]:
+        """Write ``candidate`` (its new status and payload) only while the stored row is still in ``expected`` status.
+
+        Compare-and-swap for every status change (auto capture, Review accept/reject,
+        TTL sweep): a row another path decided in between is never overwritten, and
+        ``CandidateStatusChanged`` is raised instead.
+        """
+        candidate = dict(candidate)
+        candidate["updated_at"] = utc_now()
+        source_col = str(candidate.get("source_type") or "manual").strip() or "manual"
+        candidate["source_type"] = source_col
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE memory_candidates SET status = ?, source_type = ?, updated_at = ?, payload = ? WHERE id = ? AND status = ?",
+                (candidate["status"], source_col, candidate["updated_at"], json.dumps(candidate, sort_keys=True), candidate["id"], expected),
+            )
+        if cursor.rowcount == 0:
+            _LOG.info("memory candidate %s is no longer %s; %s not written", candidate["id"], expected, candidate["status"])
+            raise CandidateStatusChanged(f"memory candidate {candidate['id']} is no longer {expected}")
+        return candidate
 
     def update_memory_candidate(self, candidate: dict[str, Any]) -> dict[str, Any]:
         candidate = dict(candidate)

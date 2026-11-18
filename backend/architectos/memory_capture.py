@@ -3,10 +3,11 @@
 One extractor (``chat_memory.evaluate_chat_turn``) serves Ask, MCP ``memory_turn``
 and the IDE hooks. This policy decides the *fate* of what it extracts:
 
-- ``auto``   — like Claude Code's auto memory: facts above ``min_confidence`` are
-  written at once (through the dedup gate); only conflicts, value updates,
-  duplicates and low-confidence facts wait in the Review Queue. Every
-  auto-written fact can be undone (``undo_auto_capture``).
+- ``auto``   — like Claude Code's auto memory: every extracted fact is written at
+  once (through the dedup gate) or dropped, nothing waits in the Review Queue.
+  Facts below ``min_confidence``, repeats and contradictions are dropped with a
+  reason on their candidate; a changed value replaces the caller's own fact when
+  the gate allows it. Every auto-written fact can be undone (``undo_auto_capture``).
 - ``review`` — the same extraction, but every fact becomes a candidate a person
   accepts or rejects (TTL ``chat_candidate_ttl_days``).
 - ``off``    — only explicit saves: "Remember …", ★ on a reply, MCP ``memory_add``.
@@ -35,8 +36,7 @@ DEFAULT_MEMORY_CAPTURE: dict[str, Any] = {
     "mode": "auto",
     "aggressiveness": "normal",
     "min_confidence": 0.7,
-    # project facts (decisions, constraints shared by a team) cost more when
-    # wrong than a personal preference or a correction, so auto needs more.
+    # Former auto threshold of project facts: kept for stored settings and PATCH, not read.
     "auto_project_min_confidence": 0.85,
     # auto: ask the model when a non-local provider is enabled; heuristic: never; llm: always try.
     "extractor": "auto",
@@ -118,15 +118,12 @@ def legacy_mirror(settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def auto_threshold(settings: dict[str, Any], kind: str, signals: list[str] | tuple[str, ...] = ()) -> float:
-    """Confidence an extracted fact needs before ``auto`` writes it at once.
+    """Confidence an extracted fact needs before ``auto`` writes it; below it the fact is dropped.
 
-    Shared project facts need ``auto_project_min_confidence`` unless the person
-    asked for the save outright ("Remember: …").
+    One visible threshold, ``min_confidence``, for every ``kind`` and signal:
+    ``auto_project_min_confidence`` is kept in stored settings but no longer read.
     """
-    base = float(settings.get("min_confidence") or 0.0)
-    if str(kind or "project") == "project" and "explicit_save" not in set(signals or ()):
-        return max(base, float(settings.get("auto_project_min_confidence") or 0.0))
-    return base
+    return float(settings.get("min_confidence") or 0.0)
 
 
 def annotate_fact(fact: dict[str, Any]) -> dict[str, Any]:

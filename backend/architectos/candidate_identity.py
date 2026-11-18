@@ -6,6 +6,7 @@ the text, title, or commit list changed.
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 STICKY_SOURCE_TYPES = {
@@ -41,8 +42,29 @@ FACT_ATOM_TEMPLATES = frozenset({
 })
 
 
+AUTO_CAPTURE_MODE = "auto"
+# Auto-capture closures that hold a claim: the same claim is not judged again while the target stays active.
+AUTO_CAPTURE_HOLDING_OUTCOMES = frozenset({"duplicate", "held"})
+# Auto-capture closures that are no verdict on the claim: they never keep a later capture of it out.
+AUTO_CAPTURE_OPEN_OUTCOMES = frozenset({"low_confidence", "conflict", "type"})
+
+
 def _normalize_fact_ident(value: str) -> str:
     return " ".join(str(value or "").split()).strip().lower()[:240]
+
+
+def auto_capture_outcome(candidate: dict[str, Any] | None) -> str:
+    """Outcome the ``auto`` capture policy recorded on a candidate (``metadata.auto_capture``), or ""."""
+    return str(dict(dict((candidate or {}).get("metadata") or {}).get("auto_capture") or {}).get("outcome") or "")
+
+
+def candidate_claim_key(candidate: dict[str, Any] | None) -> str:
+    """Identity of the claim a fact atom states (its normalized statement), whatever subject files it; "" otherwise."""
+    meta = dict((candidate or {}).get("metadata") or {})
+    if str(meta.get("template") or "").strip().lower() not in FACT_ATOM_TEMPLATES:
+        return ""
+    ident = _normalize_fact_ident(str(meta.get("fact_key") or ""))
+    return hashlib.sha1(ident.encode("utf-8")).hexdigest() if ident else ""
 
 
 def candidate_origin_key(candidate: dict[str, Any] | None) -> str:

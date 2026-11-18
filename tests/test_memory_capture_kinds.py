@@ -67,13 +67,15 @@ class FactSignalTests(unittest.TestCase):
         explicit = annotate_fact({"text": "anything", "source": "user_line", "kind": "reference", "confidence": 0.9})
         self.assertEqual((explicit["kind"], explicit["confidence"]), ("reference", 0.9))
 
-    def test_auto_threshold_is_higher_for_project_facts(self) -> None:
+    def test_auto_threshold_is_min_confidence_for_every_kind(self) -> None:
+        # One visible threshold: auto_project_min_confidence no longer raises it for project facts.
         policy = normalize_capture_settings({"min_confidence": 0.7, "auto_project_min_confidence": 0.85})
-        self.assertEqual(auto_threshold(policy, "project"), 0.85)
-        self.assertEqual(auto_threshold(policy, "feedback"), 0.7)
-        self.assertEqual(auto_threshold(policy, "user"), 0.7)
-        low = normalize_capture_settings({"min_confidence": 0.9, "auto_project_min_confidence": 0.6})
-        self.assertEqual(auto_threshold(low, "project"), 0.9)
+        for kind in ("project", "feedback", "user", "reference"):
+            self.assertEqual(auto_threshold(policy, kind), 0.7, kind)
+        high = normalize_capture_settings({"min_confidence": 0.9, "auto_project_min_confidence": 0.6})
+        self.assertEqual(auto_threshold(high, "project"), 0.9)
+        low = normalize_capture_settings({"min_confidence": 0.5, "auto_project_min_confidence": 0.95})
+        self.assertEqual(auto_threshold(low, "project"), 0.5)
 
 
 class CaptureKindsServiceTests(unittest.TestCase):
@@ -123,15 +125,17 @@ class CaptureKindsServiceTests(unittest.TestCase):
         atom = (turn["auto_accepted"] or turn["queued"])[0]
         self.assertEqual(atom["metadata"]["kind"], "reference")
 
-    def test_project_decision_with_marker_auto_saves_but_plain_statement_waits(self) -> None:
+    def test_project_decision_with_marker_and_plain_statement_both_auto_save(self) -> None:
         marked = self._turn("Architecture decision: never commit directly to main.")
         self.assertEqual(len(marked["auto_accepted"]), 1)
         self.assertEqual(marked["auto_accepted"][0]["metadata"]["kind"], "project")
         plain = self._turn("We decided to use Redis for the session cache in this service")
         self.assertTrue(plain["kept"])
-        self.assertEqual(plain["auto_accepted"], [])
-        self.assertEqual(len(plain["queued"]), 1)
-        self.assertLess(float(plain["queued"][0]["confidence"]), 0.85)
+        # Between min_confidence (0.7) and the former project threshold (0.85): written, not queued.
+        self.assertEqual(len(plain["auto_accepted"]), 1)
+        self.assertEqual(plain["queued"], [])
+        self.assertTrue(0.7 <= float(plain["auto_accepted"][0]["confidence"]) < 0.85)
+        self.assertEqual(self.service.list_memory_candidates("architectos", status="candidate")["candidates"], [])
 
     def test_explicit_remember_writes_project_fact_at_once(self) -> None:
         turn = self._turn("Remember: UniqueBirchFormatter is the required Python formatter in this repo.")
@@ -139,20 +143,28 @@ class CaptureKindsServiceTests(unittest.TestCase):
         self.assertIn("explicit_save", turn["auto_accepted"][0]["metadata"]["capture_signals"])
         self.assertEqual(auto_threshold(normalize_capture_settings(None), "project", ["explicit_save"]), 0.7)
 
-    def test_project_threshold_is_configurable(self) -> None:
-        self.service.update_settings({"memory_capture": {"auto_project_min_confidence": 0.7}})
+    def test_auto_project_min_confidence_no_longer_applies_in_auto_mode(self) -> None:
+        self.service.update_settings({"memory_capture": {"auto_project_min_confidence": 0.99}})
         plain = self._turn("We decided to use Redis for the session cache in this service")
         self.assertEqual(len(plain["auto_accepted"]), 1)
+        self.assertEqual(plain["queued"], [])
 
-    def test_code_derivable_fact_waits_for_review(self) -> None:
+    def test_code_derivable_fact_is_dropped_below_min_confidence(self) -> None:
         turn = self._turn(
             "where is the parser?",
             "Decision: the parse function is defined in backend/parser.py and returns a dict.",
         )
         self.assertTrue(turn["kept"])
         self.assertEqual(turn["auto_accepted"], [])
-        self.assertEqual(len(turn["queued"]), 1)
-        self.assertIn("derivable", turn["queued"][0]["metadata"]["capture_signals"])
+        self.assertEqual(turn["queued"], [], "nothing waits in the Review Queue")
+        self.assertEqual(self.repo.list_memory_candidates("architectos", "candidate", 50), [])
+        dropped = self.repo.list_memory_candidates("architectos", "rejected", 50)
+        self.assertEqual(len(dropped), 1)
+        self.assertIn("derivable", dropped[0]["metadata"]["capture_signals"])
+        self.assertLess(float(dropped[0]["confidence"]), 0.7)
+        reasons = " ".join(str(value) for value in (dropped[0].get("reject_reason"), (dropped[0]["metadata"].get("auto_capture") or {})))
+        self.assertIn("low_confidence", reasons.replace(" ", "_"))
+        self.assertEqual([node for node in self.repo.list_nodes() if node.metadata.get("template") == "mcp_turn_atom"], [])
 
     def test_review_card_carries_kind_and_evidence(self) -> None:
         self.service.update_settings({"memory_capture": {"mode": "review"}})

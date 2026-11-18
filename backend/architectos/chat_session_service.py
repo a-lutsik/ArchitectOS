@@ -19,17 +19,19 @@ from pathlib import Path
 from typing import Any, Iterable, TypeGuard
 
 from .adapters_base import is_local_memory_stub_text
-from .candidate_identity import candidate_origin_key
+from .candidate_identity import AUTO_CAPTURE_MODE, candidate_origin_key
 from .chat_memory import (
     collapse_similar_facts,
     evaluate_chat_turn,
     facts_from_markdown_summary,
     infer_fact_subject,
 )
+from .ingestion_candidates import DedupTargetChanged
 from .mcp_server import MCP_BIND_FILENAME, read_mcp_bind_project_id
 from .memory_capture import annotate_fact, auto_threshold, filter_facts_for_policy
-from .memory_dedup import DedupDecision
-from .models import MemoryNode, owned_by, stable_id, utc_now
+from .memory_dedup import replacement_allowed, source_hash
+from .models import owned_by, stable_id, utc_now
+from .storage_candidates import CandidateStatusChanged
 from .usage import estimate_tokens_from_text
 
 _LOG = logging.getLogger("architectos.service")
@@ -303,13 +305,18 @@ class ChatSessionServiceMixin:
     ) -> list[dict[str, Any]]:
         """One candidate per durable fact, not one blob for the whole chat.
 
-        The capture policy decides whether each atom is written at once
-        (``mode=auto``) or waits in the Review Queue (``mode=review``).
+        The capture policy decides whether each atom is written or dropped at
+        once (``mode=auto``) or waits in the Review Queue (``mode=review``). In
+        ``auto`` every fact reaches the dedup gate: similar facts of one turn are
+        not collapsed first (a negation or a changed value is another fact).
         """
         policy = self.memory_capture_settings()
         if policy["mode"] == "off":
             return []
-        facts = collapse_similar_facts(filter_facts_for_policy(list(facts or []), policy), limit=12)
+        auto = policy["mode"] == AUTO_CAPTURE_MODE
+        facts = filter_facts_for_policy(list(facts or []), policy)
+        if not auto:
+            facts = collapse_similar_facts(facts, limit=12)
         saved_atoms: list[dict[str, Any]] = []
         origin = "mcp" if source_type == "mcp" else "session_keeper"
         from_mcp = source_type == "mcp"
@@ -350,6 +357,7 @@ class ChatSessionServiceMixin:
                     "session_revision": revision,
                     "chat_memory_mode": mode,
                     **({"fact_subject": fact_subject} if fact_subject else {}),
+                    **({"capture_mode": AUTO_CAPTURE_MODE} if auto else {}),
                 },
             }
             prepared = self.ingestion_engine.prepare_candidates(project_id, [candidate], 1)
@@ -359,8 +367,8 @@ class ChatSessionServiceMixin:
             if not saved:
                 continue
             promoted = self._maybe_auto_accept_chat_candidate(saved, policy, caller_project_id=caller_project_id)
-            if promoted:
-                saved = self.repository.get_memory_candidate(str(saved.get("id") or "")) or saved
+            # Written, dropped or left for review: the stored row tells (auto-accept may also have closed it).
+            saved = self.repository.get_memory_candidate(str(saved.get("id") or "")) or saved
             if self._auto_saved(promoted):
                 self._record_keeper_event(
                     project_id,
@@ -376,7 +384,7 @@ class ChatSessionServiceMixin:
                         "template": str((saved.get("metadata") or {}).get("template") or "chat_session_atom"),
                     },
                 )
-            elif not promoted:
+            elif str(saved.get("status") or "") == "candidate":
                 self._record_keeper_event(
                     project_id,
                     chat_id,
@@ -513,7 +521,9 @@ class ChatSessionServiceMixin:
             )
             if extraction.get("extractor") == "llm":
                 unique_facts = llm_facts
-        facts = collapse_similar_facts(unique_facts, limit=12)
+        # In auto every fact atom reaches the dedup gate: a negation or a changed value is not collapsed away.
+        auto = policy.get("mode") == AUTO_CAPTURE_MODE
+        facts = unique_facts[:12] if auto else collapse_similar_facts(unique_facts, limit=12)
         decisions = list(dict.fromkeys(decisions))[:8]
 
         previous_summaries = [
@@ -571,7 +581,7 @@ class ChatSessionServiceMixin:
                     continue
                 seen_facts.add(key)
                 facts.append(extra)
-            facts = collapse_similar_facts(facts, limit=12)
+            facts = facts[:12] if auto else collapse_similar_facts(facts, limit=12)
 
         if llm_summary and "NO_DURABLE_FACTS" in llm_summary.upper() and not facts and not decisions:
             return {"text": "No durable project facts found in this chat session.", "has_facts": False, "facts": [], "type": "Lesson", "confidence": 0.4}
@@ -955,50 +965,45 @@ class ChatSessionServiceMixin:
         *,
         caller_project_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Write an extracted fact at once when the capture policy is ``auto``.
+        """Write or drop an extracted fact atom at once when the capture policy is ``auto``.
 
-        Requires a fact template, source_ref and confidence ≥
-        ``memory_capture.min_confidence``. Duplicates, revisions (value
-        updates) and near-duplicates/conflicts found by the dedup gate stay in
-        review whatever the mode. The promoted node has
-        metadata.auto_accepted=True so ``undo_auto_capture`` can reverse it.
+        Only fact atoms (``CHAT_AUTO_ACCEPT_TEMPLATES``) with a source_ref; other
+        cards stay in review. An atom never waits: below ``min_confidence`` or of a
+        type outside ``CHAT_AUTO_ACCEPT_TYPES`` it is dropped, otherwise the dedup
+        gate decides (``_write_auto_capture``). A dropped atom is a ``rejected``
+        candidate whose ``metadata.auto_capture`` records ``outcome``, ``reason`` and
+        ``target_id``. Returns the promote result when memory was written, else None.
+        A written node has metadata.auto_accepted=True so ``undo_auto_capture`` can
+        reverse it.
         """
         policy = settings if settings and "mode" in settings else self.memory_capture_settings()
         if policy.get("mode") != "auto":
             return None
         if not candidate or str(candidate.get("status") or "candidate") != "candidate":
             return None
-        meta_in = dict(candidate.get("metadata") or {})
-        kind = str(meta_in.get("kind") or "project")
-        if float(candidate.get("confidence") or 0.0) < auto_threshold(policy, kind, list(meta_in.get("capture_signals") or [])):
-            return None
-        if not str(candidate.get("source_ref") or "").strip():
-            return None
-        if str(candidate.get("type") or "") not in self.CHAT_AUTO_ACCEPT_TYPES:
-            return None
         meta = dict(candidate.get("metadata") or {})
         if str(meta.get("template") or "") not in self.CHAT_AUTO_ACCEPT_TEMPLATES:
             return None
-        if meta.get("duplicate"):
+        if not str(candidate.get("source_ref") or "").strip():
             return None
-        if meta.get("revision"):
-            # Human fact updates stay in Review for explicit accept → SUPERSEDES.
-            return None
-        blocked, held, decision = self._auto_accept_verdict(candidate, caller_project_id)
-        if held is not None:
-            # Another project already stored this fact: nothing to write or to review.
-            return self._hold_memory_candidate(candidate, held)
-        if blocked:
-            return None
-        candidate["metadata"] = {**meta, "auto_accepted": True, "auto_accepted_by": caller_project_id}
-        self.repository.update_memory_candidate(candidate)
+        confidence = float(candidate.get("confidence") or 0.0)
+        threshold = auto_threshold(policy, str(meta.get("kind") or "project"))
+        if confidence < threshold:
+            return self._close_auto_capture(candidate, "low_confidence", f"confidence {confidence:.2f} is below min_confidence {threshold:.2f}")
+        node_type = str(candidate.get("type") or "")
+        if node_type not in self.CHAT_AUTO_ACCEPT_TYPES:
+            return self._close_auto_capture(candidate, "type", f"type {node_type or 'none'} is not captured automatically")
         candidate_id = str(candidate.get("id") or "")
         try:
-            return self.promote_memory_candidate(
-                candidate_id,
-                caller_project_id=caller_project_id,
-                gate_decision=(decision, None) if decision is not None else None,
-            )
+            try:
+                return self._write_auto_capture(candidate, caller_project_id)
+            except DedupTargetChanged:
+                # Another writer changed the node the gate judged: judge once more, never fall back to writing beside it.
+                _LOG.info("auto capture of candidate %s: target changed, re-running the gate once", candidate_id)
+                return self._write_auto_capture(candidate, caller_project_id)
+        except CandidateStatusChanged:
+            _LOG.info("auto capture of candidate %s: decided by another path, nothing written", candidate_id)
+            return None
         except Exception as exc:  # noqa: BLE001 - auto-accept must never break the chat turn
             current = self.repository.get_memory_candidate(candidate_id) or candidate
             if str(current.get("status") or "") == "promoted":
@@ -1007,61 +1012,108 @@ class ChatSessionServiceMixin:
                 node = self.repository.get_node(str(current.get("promoted_node_id") or ""))
                 return {"candidate": current, "memory": node.to_dict() if node else None}
             _LOG.warning("chat auto-accept failed for %s, left in review: %s", candidate_id, exc)
-            current["metadata"] = {
-                key: value for key, value in dict(current.get("metadata") or {}).items()
-                if key not in {"auto_accepted", "auto_accepted_by"}
-            }
-            self.repository.update_memory_candidate(current)
             return None
+
+    def _write_auto_capture(self, candidate: dict[str, Any], caller_project_id: str | None) -> dict[str, Any] | None:
+        """Apply the dedup gate verdict for one auto-capture atom.
+
+        Ownership is judged for the caller project or, for an unbound capture, the
+        candidate's own project. A repeat (zero edit, or judged a duplicate) is
+        dropped: ``duplicate`` when the caller owns the stored node, ``held`` when
+        another project does. A contradiction is dropped as ``conflict``. A value
+        ``update`` of the caller's own head replaces it only when
+        ``replacement_allowed``; otherwise, like an update of a node the caller
+        does not own, the fact is written beside it with ``possible_duplicate_of``.
+        ``enrich`` folds into the caller's node; anything else is written, flagged
+        when a close neighbour exists.
+        """
+        owner = caller_project_id or str(candidate.get("project_id") or "architectos")
+        meta = dict(candidate.get("metadata") or {})
+        scope = str(candidate.get("scope") or "project")
+        text = str(candidate.get("text") or "")
+        decision, held = self._gate_decision(
+            str(candidate.get("label") or ""), text, str(candidate.get("type") or "Lesson"), scope,
+            self._memory_project_id_for_scope(scope, candidate.get("project_id")), owner,
+        )
+        if held is not None:
+            return self._close_auto_capture(candidate, "held", "already stored by another project", held.id, held_by=held.id)
+        suggested = str(decision.details.get("suggested_action") or "")
+        verdict = suggested or decision.action
+        target_id = decision.target_id or decision.near_id
+        target = self.repository.get_node(target_id) if target_id else None
+        reason = str(decision.details.get("suggested_reason") or decision.reason)
+        if verdict == "duplicate":
+            outcome = "duplicate" if target is None or owned_by(target, owner) else "held"
+            return self._close_auto_capture(candidate, outcome, reason, target_id)
+        if verdict == "conflict":
+            return self._close_auto_capture(candidate, "conflict", reason, target_id)
+        outcome = "written"
+        if decision.action in {"update", "enrich"} and target is not None:
+            target_meta = dict(target.metadata or {})
+            same_turn = (
+                str(target_meta.get("source_ref") or "") == str(candidate.get("source_ref") or "")
+                and int(target_meta.get("session_revision") or 0) == int(meta.get("session_revision") or 0)
+            )
+            head = not target_meta.get("invalid_at") and not target_meta.get("superseded_by")
+            if decision.action == "update" and not (head and replacement_allowed(text, str(target.text or ""), same_turn=same_turn)):
+                decision = self._dedup_suggestion(decision)
+                outcome = "beside"
+            else:
+                decision.details = {**decision.details, "target_hash": source_hash(str(target.label or ""), str(target.text or ""))}
+                outcome = "replaced" if decision.action == "update" else "folded"
+        elif decision.near_id and (suggested or decision.near_score >= self.memory_dedup.NEAR_DUPLICATE_SIMILARITY):
+            outcome = "beside"
+        record = {"outcome": outcome, "reason": reason, **({"target_id": target_id} if target_id and outcome != "written" else {})}
+        written = self.promote_memory_candidate(
+            str(candidate.get("id") or ""),
+            caller_project_id=caller_project_id,
+            gate_decision=(decision, None),
+            auto_capture=record,
+        )
+        _LOG.info(
+            "auto capture candidate=%s project=%s caller=%s outcome=%s node=%s target=%s",
+            candidate.get("id"), candidate.get("project_id"), caller_project_id, outcome,
+            (written.get("memory") or {}).get("id"), record.get("target_id", ""),
+        )
+        return written
+
+    def _close_auto_capture(
+        self, candidate: dict[str, Any], outcome: str, reason: str, target_id: str = "", *, held_by: str = ""
+    ) -> None:
+        """Drop an auto-capture atom: ``rejected`` with its ``metadata.auto_capture`` record, nothing written.
+
+        ``held_by`` names a node another project owns that states this very fact
+        (``dedup_held_by``, as a held Review accept records it).
+        """
+        record = {"outcome": outcome, "reason": reason, **({"target_id": target_id} if target_id else {})}
+        closed = {
+            **candidate,
+            "status": "rejected",
+            "rejected_at": utc_now(),
+            "reject_reason": f"auto capture: {outcome}",
+            "metadata": {
+                **dict(candidate.get("metadata") or {}),
+                "auto_capture": record,
+                **({"dedup_held_by": held_by} if held_by else {}),
+            },
+        }
+        try:
+            self.repository.transition_memory_candidate(closed, expected="candidate")
+        except CandidateStatusChanged:
+            _LOG.info("auto capture of candidate %s: decided by another path, not dropped as %s", candidate.get("id"), outcome)
+            return None
+        _LOG.info(
+            "auto capture candidate=%s project=%s outcome=%s target=%s: dropped",
+            candidate.get("id"), candidate.get("project_id"), outcome, target_id,
+        )
+        return None
 
     @staticmethod
     def _auto_saved(promoted: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
-        """Whether auto-accept wrote memory: a held candidate is answered too, but rejected."""
+        """Whether auto-accept wrote memory (its candidate is ``promoted``)."""
         if not promoted or not promoted.get("memory"):
             return False
         return str((promoted.get("candidate") or {}).get("status") or "") == "promoted"
-
-    def _auto_accept_near_duplicate(self, candidate: dict[str, Any], caller_project_id: str | None = None) -> bool:
-        """Block auto-write when the atom restates or nearly restates an existing node."""
-        return self._auto_accept_verdict(candidate, caller_project_id)[0]
-
-    def _auto_accept_verdict(
-        self, candidate: dict[str, Any], caller_project_id: str | None
-    ) -> tuple[bool, MemoryNode | None, DedupDecision | None]:
-        """``(blocked, held, decision)`` of the gate for an auto-accept candidate.
-
-        ``blocked`` keeps the atom in review; ``held`` is a node another project
-        owns that already states this very fact (only with a caller project): the
-        atom is then neither written nor queued. ``decision`` (when the gate ran)
-        is handed to promote so the atom is classified once.
-        """
-        meta = dict(candidate.get("metadata") or {})
-        if meta.get("revision"):
-            # Revisions must promote as a new node + SUPERSEDES, not be blocked as near-dups.
-            return False, None, None
-        scope = str(candidate.get("scope") or "project")
-        try:
-            decision, held = self._gate_decision(
-                str(candidate.get("label") or ""),
-                str(candidate.get("text") or ""),
-                str(candidate.get("type") or "Lesson"),
-                scope,
-                self._memory_project_id_for_scope(scope, candidate.get("project_id")),
-                caller_project_id,
-                allow_llm=False,
-            )
-        except Exception:  # noqa: BLE001 - never fail a chat/MCP turn on dedup
-            return False, None, None
-        if held is not None:
-            return True, held, decision
-        # Duplicates, enrichments, value updates and contradictions stay in
-        # review: a person (not an auto-accepted chat turn) decides whether the
-        # stored fact changed. So do suggestions and close (lexical or semantic)
-        # neighbours.
-        if decision.action != "new" or decision.details.get("suggested_action"):
-            return True, None, decision
-        near = bool(decision.near_id) and decision.near_score >= self.memory_dedup.NEAR_DUPLICATE_SIMILARITY
-        return near, None, decision
 
     def _capture_favorite_message_candidate(self, project_id: str, chat_id: str, message_index: int, user_text: str, assistant_text: str) -> dict[str, Any] | None:
         # Explicit ★ save always creates a candidate (opt-in), but still prefer facts when possible.

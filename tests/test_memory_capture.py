@@ -1,8 +1,11 @@
 """Memory capture policy (stage A): one extractor, the mode decides a fact's fate."""
 from __future__ import annotations
 
+import itertools
 import json
+import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -17,10 +20,133 @@ from backend.architectos.memory_capture import (
     normalize_capture_settings,
 )
 from backend.architectos.memory_dedup import DedupDecision
+from backend.architectos.models import MemoryNode
 from backend.architectos.service import ArchitectOSService
 
 DECISION = "Architecture decision: never commit directly to main."
 CONSTRAINT = "Constraint: always use pytest for tests in this repository."
+
+# Atom pairs with the verdict and the auto outcome the design requires (docs/notes/auto-capture-architect.md, Q1).
+DEDUP_PAIRS: list[dict[str, Any]] = [
+    json.loads(line)
+    for line in (Path(__file__).parent / "data" / "dedup_pairs.jsonl").read_text(encoding="utf-8").splitlines()
+    if line.strip()
+]
+# Every capture atom template; chat_fact_keeper has no producer left (stored legacy candidates only), so the
+# end-to-end scenarios run the two templates a turn builds: Ask and MCP.
+ATOM_TEMPLATES = ("chat_session_atom", "mcp_turn_atom", "chat_fact_keeper")
+TURN_TEMPLATES = ATOM_TEMPLATES[:2]
+_TEMPLATE_ARGS: dict[str, dict[str, str]] = {
+    "chat_session_atom": {},
+    "mcp_turn_atom": {"source_type": "mcp", "template": "mcp_turn_atom", "id_kind": "mcp_turn_atom"},
+}
+_OWN_PROJECT = object()
+_PROJECT_IDS = itertools.count()
+
+RATE_5000 = "The API rate limit is 5000 requests per hour for every client token"
+RATE_7000 = RATE_5000.replace("5000", "7000")
+RATE_9000 = RATE_5000.replace("5000", "9000")
+RATE_5000_RU = "Лимит запросов к API составляет 30 запросов в минуту для каждого токена клиента"
+REDIS = "We use Redis for the session cache in the production environment of the billing service"
+REDIS_NOT = "We do not use Redis for the session cache in the production environment of the billing service"
+PREFERENCE = "I prefer answers in 5 short bullet points with the key command first"
+
+
+def new_project() -> str:
+    return f"project_{next(_PROJECT_IDS)}"
+
+
+def enqueue_atoms(
+    service: ArchitectOSService,
+    texts: list[str],
+    *,
+    chat: str = "chat-1",
+    project: str = "project_a",
+    template: str = "chat_session_atom",
+    confidence: float = 0.9,
+    kind: str = "project",
+    node_type: str = "Decision",
+    revision: int = 1,
+    caller: Any = _OWN_PROJECT,
+) -> list[dict[str, Any]]:
+    """Capture facts the way a turn does: ``_enqueue_session_fact_atoms`` builds the real label and body."""
+    facts = [{"text": text, "confidence": confidence, "kind": kind, "type": node_type, "source": "user_statement"} for text in texts]
+    return service._enqueue_session_fact_atoms(  # noqa: SLF001 - the seam both Ask and MCP turns go through
+        project, chat, revision, facts, mode="strict", trigger="test",
+        caller_project_id=project if caller is _OWN_PROJECT else caller, **_TEMPLATE_ARGS[template],
+    )
+
+
+def atom_nodes(service: ArchitectOSService, project_id: str | None = None) -> list[MemoryNode]:
+    """Nodes written from capture atoms (stored as in the graph: active or not), oldest first."""
+    nodes = [node for node in service.repository.list_nodes() if (node.metadata or {}).get("template") in ATOM_TEMPLATES]
+    return [node for node in nodes if project_id is None or node.project_id == project_id]
+
+
+def is_live(node: MemoryNode) -> bool:
+    return node.status == "active" and not node.metadata.get("invalid_at")
+
+
+def live_atoms(service: ArchitectOSService, project_id: str | None = None) -> list[MemoryNode]:
+    return [node for node in atom_nodes(service, project_id) if is_live(node)]
+
+
+def node_with(service: ArchitectOSService, fact: str, project_id: str | None = None) -> MemoryNode:
+    found = [node for node in atom_nodes(service, project_id) if node.text.endswith(fact)]
+    assert len(found) == 1, f"expected one node for {fact!r}, found {len(found)}"
+    return found[0]
+
+
+def supersedes_edges(service: ArchitectOSService) -> list[tuple[str, str]]:
+    return [(edge.source, edge.target) for edge in service.repository.list_edges() if edge.type == "SUPERSEDES"]
+
+
+_READ_STATS = frozenset({"access_count", "last_accessed_at", "memory_score", "last_refresh_reason"})
+
+
+def node_view(service: ArchitectOSService, node_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """A node and its events as a write could change them (``updated_at`` and read statistics left out)."""
+    node = service.repository.get_node(node_id).to_dict()
+    node["metadata"] = {key: value for key, value in node["metadata"].items() if key not in _READ_STATS}
+    node.pop("updated_at")
+    return node, service.repository.list_memory_events(node_id)
+
+
+def candidates_of(service: ArchitectOSService, project_id: str, status: str | None = None) -> list[dict[str, Any]]:
+    items = service.repository.list_memory_candidates(project_id, status, 500)
+    return [item for item in items if (item.get("metadata") or {}).get("template") in ATOM_TEMPLATES]
+
+
+def queued_atoms(service: ArchitectOSService, project_id: str) -> list[dict[str, Any]]:
+    """Capture atoms the Review Queue listing shows (it lists status ``candidate``)."""
+    items = service.list_memory_candidates(project_id, status="candidate", limit=500)["candidates"]
+    return [item for item in items if (item.get("metadata") or {}).get("template") in ATOM_TEMPLATES]
+
+
+def close_reasons(candidate: dict[str, Any]) -> set[str]:
+    """Why a candidate was closed: ``reject_reason`` and ``metadata.auto_capture`` (reason, outcome), normalized."""
+    capture = dict((candidate.get("metadata") or {}).get("auto_capture") or {})
+    raw = (candidate.get("reject_reason"), capture.get("reason"), capture.get("outcome"))
+    return {re.sub(r"[\s\-]+", "_", str(value).strip().lower()) for value in raw if value}
+
+
+def closed_for(service: ArchitectOSService, project_id: str, reason: str) -> list[dict[str, Any]]:
+    """Capture atoms of the project closed as ``rejected`` for ``reason``."""
+    return [
+        item for item in candidates_of(service, project_id, "rejected")
+        if any(reason in found for found in close_reasons(item))
+    ]
+
+
+def pair_templates(row: dict[str, Any]) -> list[tuple[str, str]]:
+    return [tuple(row["templates"])] if row.get("templates") else [(name, name) for name in TURN_TEMPLATES]  # type: ignore[misc]
+
+
+def pairs_with(outcome: str, verdict: str | None = None) -> list[dict[str, Any]]:
+    return [
+        row for row in DEDUP_PAIRS
+        if not row["residual"] and row["outcome"] == outcome and (verdict is None or row["verdict"] == verdict)
+    ]
 
 
 class CapturePolicyUnitTests(unittest.TestCase):
@@ -136,11 +262,14 @@ class CapturePolicyServiceTests(unittest.TestCase):
         explicit = self.service.add_memory({"label": "Branching", "text": DECISION, "type": "Decision"})
         self.assertTrue(explicit.get("id"))
 
-    def test_min_confidence_holds_low_confidence_facts_for_review(self) -> None:
+    def test_min_confidence_drops_low_confidence_facts_instead_of_queueing_them(self) -> None:
         self.service.update_settings({"memory_capture": {"mode": "auto", "min_confidence": 0.9}})
-        finalized = self._finalize(DECISION)
-        self.assertTrue(finalized["atoms"])
-        self.assertTrue(all(item["status"] == "candidate" for item in finalized["atoms"]))
+        self._finalize(DECISION)
+        self.assertEqual(self._atoms("candidate"), [], "nothing waits in the Review Queue")
+        dropped = self._atoms("rejected")
+        self.assertTrue(dropped)
+        self.assertTrue(all(any("low_confidence" in reason for reason in close_reasons(item)) for item in dropped))
+        self.assertEqual(atom_nodes(self.service), [])
 
     def test_conservative_drops_assistant_mined_facts(self) -> None:
         # A short, non-durable user question; the facts come from the assistant reply only.
@@ -268,6 +397,400 @@ class CapturePolicyServiceTests(unittest.TestCase):
             ).fetchall()
         self.assertIn("idx_keeper_events_status", " ".join(str(row[-1]) for row in plan))
 
+    # -- auto mode without a queue: a fact is written or dropped, never left for review ------------------
+    def _store(self, text: str, project: str, *, template: str = "chat_session_atom", chat: str = "chat-1") -> MemoryNode:
+        """Capture ``text`` as the first fact of a project and return its node (the setup must write exactly one)."""
+        enqueue_atoms(self.service, [text], project=project, template=template, chat=chat)
+        stored = atom_nodes(self.service, project)
+        self.assertEqual(len(stored), 1, "setup: the first fact is written")
+        return stored[0]
+
+    def _beside(self, project: str, old: MemoryNode) -> MemoryNode:
+        """The one atom node of the project other than ``old``."""
+        others = [node for node in atom_nodes(self.service, project) if node.id != old.id]
+        self.assertEqual(len(others), 1, "the incoming fact is written as one new node")
+        return others[0]
+
+    def _assert_queue_empty(self, project: str) -> None:
+        self.assertEqual([item["label"] for item in queued_atoms(self.service, project)], [])
+
+    def test_fact_below_min_confidence_is_dropped_with_a_reason(self) -> None:
+        facts = {"en": "The deploy pipeline keeps build artifacts for fourteen days", "ru": "Пайплайн деплоя хранит артефакты сборки четырнадцать дней"}
+        for template, (lang, text) in itertools.product(TURN_TEMPLATES, facts.items()):
+            with self.subTest(template=template, lang=lang):
+                project = new_project()
+                enqueue_atoms(self.service, [text], project=project, template=template, confidence=0.6)
+                self.assertEqual(atom_nodes(self.service, project), [])
+                self.assertEqual(len(closed_for(self.service, project, "low_confidence")), 1)
+                self._assert_queue_empty(project)
+
+    def test_project_fact_from_min_confidence_up_is_written_and_min_confidence_is_the_only_threshold(self) -> None:
+        for confidence in (0.7, 0.75):
+            with self.subTest(confidence=confidence):
+                project = new_project()
+                enqueue_atoms(self.service, [RATE_5000], project=project, confidence=confidence, kind="project")
+                self.assertEqual(len(live_atoms(self.service, project)), 1)
+                self.assertEqual([item["status"] for item in candidates_of(self.service, project)], ["promoted"])
+                self._assert_queue_empty(project)
+        self.service.update_settings({"memory_capture": {"min_confidence": 0.9}})
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project, confidence=0.8)
+        self.assertEqual(atom_nodes(self.service, project), [])
+        self.assertEqual(len(closed_for(self.service, project, "low_confidence")), 1)
+        self._assert_queue_empty(project)
+
+    def test_low_confidence_reject_does_not_block_a_later_capture_of_the_same_fact(self) -> None:
+        for template, text in (("chat_session_atom", RATE_5000), ("mcp_turn_atom", RATE_5000_RU)):
+            with self.subTest(template=template):
+                project = new_project()
+                enqueue_atoms(self.service, [text], project=project, template=template, chat="chat-1", confidence=0.5)
+                self.assertEqual(len(closed_for(self.service, project, "low_confidence")), 1)
+                self.assertEqual(atom_nodes(self.service, project), [])
+                enqueue_atoms(self.service, [text], project=project, template=template, chat="chat-2", confidence=0.95)
+                self.assertEqual(len(live_atoms(self.service, project)), 1, "the same fact at 0.95 is written")
+                self._assert_queue_empty(project)
+
+    def test_zero_edit_restatement_is_a_duplicate_and_writes_nothing(self) -> None:
+        texts = [row["a"] for row in pairs_with("reject", "duplicate")] + [RATE_5000_RU]
+        for text, (stored_template, incoming_template) in itertools.product(texts, itertools.product(TURN_TEMPLATES, repeat=2)):
+            with self.subTest(text=text[:40], stored=stored_template, incoming=incoming_template):
+                project = new_project()
+                stored = self._store(text, project, template=stored_template)
+                enqueue_atoms(self.service, [text], project=project, template=incoming_template, chat="chat-2")
+                self.assertEqual([node.id for node in atom_nodes(self.service, project)], [stored.id])
+                self.assertEqual(len(closed_for(self.service, project, "duplicate")), 1)
+                self._assert_queue_empty(project)
+
+    def test_duplicate_claim_is_suppressed_only_while_its_target_is_active(self) -> None:
+        project = new_project()
+        stored = self._store(RATE_5000, project)
+        for chat in ("chat-2", "chat-3"):
+            enqueue_atoms(self.service, [RATE_5000], project=project, chat=chat)
+            self.assertEqual([node.id for node in atom_nodes(self.service, project)], [stored.id], chat)
+            self._assert_queue_empty(project)
+        self.assertGreaterEqual(len(closed_for(self.service, project, "duplicate")), 1)
+        stored.status = "archived"
+        self.service.repository.upsert_node(stored)
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-4")
+        written = live_atoms(self.service, project)
+        self.assertEqual([node.text.endswith(RATE_5000) for node in written], [True], "the claim is free again once its target is gone")
+        self._assert_queue_empty(project)
+
+    def test_one_inserted_negation_is_a_conflict_and_changes_nothing(self) -> None:
+        for row in pairs_with("reject", "conflict"):
+            for stored_template, incoming_template in pair_templates(row):
+                with self.subTest(pair=row["id"], stored=stored_template, incoming=incoming_template):
+                    project = new_project()
+                    stored = self._store(row["a"], project, template=stored_template)
+                    before, edges = node_view(self.service, stored.id), len(self.service.repository.list_edges())
+                    enqueue_atoms(self.service, [row["b"]], project=project, template=incoming_template, chat="chat-2")
+                    self.assertEqual([node.id for node in atom_nodes(self.service, project)], [stored.id])
+                    self.assertEqual(node_view(self.service, stored.id), before)
+                    self.assertEqual(len(self.service.repository.list_edges()), edges)
+                    self.assertEqual(len(closed_for(self.service, project, "conflict")), 1)
+                    self._assert_queue_empty(project)
+
+    def test_conflict_reject_does_not_block_a_later_capture_of_the_same_fact(self) -> None:
+        project = new_project()
+        stored = self._store(REDIS, project)
+        enqueue_atoms(self.service, [REDIS_NOT], project=project, chat="chat-2")
+        self.assertEqual(len(closed_for(self.service, project, "conflict")), 1)
+        stored.status = "archived"
+        self.service.repository.upsert_node(stored)
+        enqueue_atoms(self.service, [REDIS_NOT], project=project, chat="chat-3")
+        self.assertEqual([node.text.endswith(REDIS_NOT) for node in live_atoms(self.service, project)], [True])
+        self._assert_queue_empty(project)
+
+    def test_value_change_from_another_turn_replaces_the_own_head(self) -> None:
+        changes = [(row["a"], row["b"], pair_templates(row)) for row in pairs_with("replace", "update")]
+        changes.append((RATE_5000, RATE_9000, pair_templates({})))
+        changes.append((RATE_5000_RU, RATE_5000_RU.replace("30", "90"), pair_templates({})))
+        for old_text, new_text, templates in changes:
+            for stored_template, incoming_template in templates:
+                with self.subTest(old=old_text[:40], stored=stored_template, incoming=incoming_template):
+                    project = new_project()
+                    stored = self._store(old_text, project, template=stored_template)
+                    enqueue_atoms(self.service, [new_text], project=project, template=incoming_template, chat="chat-2")
+                    new = self._beside(project, stored)
+                    self.assertEqual([node.id for node in live_atoms(self.service, project)], [new.id])
+                    old = self.service.repository.get_node(stored.id)
+                    assert old is not None
+                    self.assertTrue(old.metadata.get("invalid_at"))
+                    self.assertEqual(old.metadata.get("superseded_by"), new.id)
+                    self.assertIn((new.id, stored.id), supersedes_edges(self.service))
+                    self.assertEqual(sorted(item["status"] for item in candidates_of(self.service, project)), ["promoted", "promoted"])
+                    self._assert_queue_empty(project)
+                    hits = {hit["node"]["id"] for hit in self.service.search_memory(new_text, project_id=project)["hits"]}
+                    self.assertIn(new.id, hits)
+                    self.assertNotIn(stored.id, hits, "the replaced fact is out of search")
+
+    def test_value_change_that_may_not_replace_keeps_both_facts(self) -> None:
+        same_turn = [(RATE_5000, RATE_9000, template, template, "chat-1") for template in TURN_TEMPLATES]
+        # The gate says update, but a number that names the item ("Stage 2", "Спринт 15") never replaces.
+        numbered = [
+            (row["a"], row["b"], stored, incoming, "chat-2")
+            for row in pairs_with("keep_both", "update") for stored, incoming in pair_templates(row)
+        ]
+        for old_text, new_text, stored_template, incoming_template, chat in same_turn + numbered:
+            with self.subTest(old=old_text[:40], stored=stored_template, chat=chat):
+                project = new_project()
+                stored = self._store(old_text, project, template=stored_template, chat="chat-1")
+                enqueue_atoms(self.service, [new_text], project=project, template=incoming_template, chat=chat)
+                new = self._beside(project, stored)
+                self.assertEqual(sorted(node.id for node in live_atoms(self.service, project)), sorted([stored.id, new.id]))
+                self.assertEqual(new.metadata.get("possible_duplicate_of"), stored.id)
+                self.assertEqual((new.metadata.get("dedup_suggestion") or {}).get("action"), "update")
+                self.assertEqual(supersedes_edges(self.service), [])
+                self._assert_queue_empty(project)
+
+    def test_value_change_in_a_later_revision_of_the_same_chat_replaces_the_head(self) -> None:
+        # An Ask chat is finalized again after the person continued it: same chat, next session revision.
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                project = new_project()
+                stored = self._store(RATE_5000, project, template=template, chat="chat-1")
+                enqueue_atoms(self.service, [RATE_9000], project=project, template=template, chat="chat-1", revision=2)
+                new = self._beside(project, stored)
+                self.assertEqual([node.id for node in live_atoms(self.service, project)], [new.id])
+                self.assertIn((new.id, stored.id), supersedes_edges(self.service))
+                self._assert_queue_empty(project)
+
+    def test_a_number_that_designates_an_item_never_replaces_the_stored_fact(self) -> None:
+        invoice = {
+            "en": ("Invoice № 5 is issued to the customer on the first day of every month",
+                   "Invoice № 6 is issued to the customer on the first day of every month"),
+            "ru": ("Счёт № 5 выставляется заказчику в первый день каждого месяца",
+                   "Счёт № 6 выставляется заказчику в первый день каждого месяца"),
+        }
+        for lang, (old_text, new_text) in invoice.items():
+            for template in TURN_TEMPLATES:
+                with self.subTest(lang=lang, template=template):
+                    project = new_project()
+                    stored = self._store(old_text, project, template=template)
+                    enqueue_atoms(self.service, [new_text], project=project, template=template, chat="chat-2")
+                    new = self._beside(project, stored)
+                    self.assertEqual(sorted(node.id for node in live_atoms(self.service, project)), sorted([stored.id, new.id]))
+                    self.assertEqual(new.metadata.get("possible_duplicate_of"), stored.id)
+                    self.assertEqual(supersedes_edges(self.service), [])
+                    self._assert_queue_empty(project)
+
+    def test_near_neighbour_without_the_judge_is_written_with_possible_duplicate_of(self) -> None:
+        near = [row for row in DEDUP_PAIRS if row["id"] in {"alive_function_word_ru", "alive_swap_counts_en", "alive_swapped_roles_en"}]
+        self.assertEqual(len(near), 3)
+        for row in near:
+            with self.subTest(pair=row["id"]):
+                project = new_project()
+                stored = self._store(row["a"], project)
+                enqueue_atoms(self.service, [row["b"]], project=project, chat="chat-2")
+                new = self._beside(project, stored)
+                self.assertEqual(sorted(node.id for node in live_atoms(self.service, project)), sorted([stored.id, new.id]))
+                self.assertEqual(new.metadata.get("possible_duplicate_of"), stored.id)
+                self.assertEqual(supersedes_edges(self.service), [])
+                self._assert_queue_empty(project)
+
+    def test_legacy_chat_fact_keeper_candidate_follows_the_same_rules(self) -> None:
+        # No producer builds this template any more; candidates stored earlier still go through the auto path.
+        body = "Durable fact extracted from Ask (not a full transcript).\n\n"
+
+        def legacy(project: str, fact: str, confidence: float, node_type: str = "Decision") -> dict[str, Any]:
+            return self.service.repository.upsert_memory_candidate({
+                "id": f"legacy-{project}", "project_id": project, "source_type": "chat", "source_ref": "chat-old", "status": "candidate",
+                "label": f"Chat fact: {fact[:72]}", "type": node_type, "scope": "project", "text": f"{body}{fact}", "confidence": confidence,
+                "metadata": {"template": "chat_fact_keeper", "kind": "project", "fact_key": fact},
+            })
+
+        low = new_project()
+        self.service._maybe_auto_accept_chat_candidate(legacy(low, RATE_5000, 0.6), caller_project_id=low)  # noqa: SLF001
+        self.assertEqual(atom_nodes(self.service, low), [])
+        self.assertEqual(len(closed_for(self.service, low, "low_confidence")), 1)
+        wrong_type = new_project()
+        self.service._maybe_auto_accept_chat_candidate(legacy(wrong_type, RATE_5000, 0.9, "Meeting"), caller_project_id=wrong_type)  # noqa: SLF001
+        self.assertEqual(atom_nodes(self.service, wrong_type), [])
+        self.assertEqual(len(closed_for(self.service, wrong_type, "type")), 1)
+        ok = new_project()
+        self.service._maybe_auto_accept_chat_candidate(legacy(ok, RATE_5000, 0.75), caller_project_id=ok)  # noqa: SLF001
+        self.assertEqual(len(live_atoms(self.service, ok)), 1)
+        for project in (low, wrong_type, ok):
+            self._assert_queue_empty(project)
+
+    def test_a_different_fact_about_the_same_topic_is_written_beside_the_old_one(self) -> None:
+        for row in pairs_with("write"):
+            for stored_template, incoming_template in pair_templates(row):
+                with self.subTest(pair=row["id"], stored=stored_template, incoming=incoming_template):
+                    project = new_project()
+                    stored = self._store(row["a"], project, template=stored_template)
+                    enqueue_atoms(self.service, [row["b"]], project=project, template=incoming_template, chat="chat-2")
+                    new = self._beside(project, stored)
+                    self.assertEqual(sorted(node.id for node in live_atoms(self.service, project)), sorted([stored.id, new.id]))
+                    self.assertEqual(supersedes_edges(self.service), [])
+                    self._assert_queue_empty(project)
+
+    def test_two_unrelated_facts_about_one_file_both_stay_alive(self) -> None:
+        facts = {
+            "en": ("`storage.py` opens every SQLite connection with a 30 second busy timeout",
+                   "`storage.py` stores each memory node as one JSON payload row"),
+            "ru": ("В `storage.py` каждое соединение SQLite открывается с таймаутом блокировки 30 секунд",
+                   "В `storage.py` каждый узел памяти хранится одной строкой с JSON"),
+        }
+        for (lang, (first, second)), template in itertools.product(facts.items(), TURN_TEMPLATES):
+            with self.subTest(lang=lang, template=template):
+                project = new_project()
+                stored = self._store(first, project, template=template)
+                enqueue_atoms(self.service, [second], project=project, template=template, chat="chat-2")
+                new = self._beside(project, stored)
+                self.assertEqual(sorted(node.id for node in live_atoms(self.service, project)), sorted([stored.id, new.id]))
+                self.assertEqual(supersedes_edges(self.service), [])
+                self.assertEqual([item["status"] for item in candidates_of(self.service, project, "candidate")], [])
+                self._assert_queue_empty(project)
+
+    def test_value_change_of_a_turn_is_not_skipped_before_the_gate(self) -> None:
+        # Both turns go through capture_memory_turn: the lexical near-duplicate of the old limit must not drop the new one.
+        # The facts score 0.84, under the former project threshold: it is ignored now, set low so the first turn is written on HEAD too.
+        self.service.update_settings({"memory_capture": {"auto_project_min_confidence": 0.7}})
+        first = self.service.capture_memory_turn("Architecture decision: the API rate limit is 5000 requests per hour.", project_id="project_a")
+        second = self.service.capture_memory_turn("Architecture decision: the API rate limit is 9000 requests per hour.", project_id="project_a")
+        self.assertEqual((len(first["auto_accepted"]), first["queued"]), (1, []))
+        self.assertEqual((len(second["auto_accepted"]), second["queued"]), (1, []))
+        old, new = atom_nodes(self.service, "project_a")
+        self.assertTrue(new.text.endswith("9000 requests per hour."))
+        self.assertEqual([node.id for node in live_atoms(self.service, "project_a")], [new.id])
+        self.assertIn((new.id, old.id), supersedes_edges(self.service))
+        self._assert_queue_empty("project_a")
+
+    def test_facts_of_one_turn_reach_the_gate_instead_of_being_collapsed(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                project = new_project()
+                enqueue_atoms(self.service, [REDIS, REDIS_NOT], project=project, template=template)
+                self.assertEqual([node.text.endswith(REDIS) for node in live_atoms(self.service, project)], [True])
+                self.assertEqual(len(closed_for(self.service, project, "conflict")), 1, "the contradiction is judged, not folded away")
+                self._assert_queue_empty(project)
+
+    def test_ask_session_keeps_two_value_facts_of_one_turn(self) -> None:
+        finalized = self._finalize(
+            "Architecture decision: the rate limit is 5000 requests per hour.\n"
+            "Architecture decision: the rate limit is 9000 requests per hour."
+        )
+        self.assertEqual(len(finalized["atoms"]), 2)
+        nodes = live_atoms(self.service, "architectos")
+        self.assertEqual(len(nodes), 2, "one turn never replaces its own fact")
+        self.assertEqual(supersedes_edges(self.service), [])
+        self._assert_queue_empty("architectos")
+
+    def test_type_outside_the_auto_accept_set_is_rejected_with_a_reason(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                project = new_project()
+                enqueue_atoms(self.service, [RATE_5000], project=project, template=template, node_type="Meeting")
+                self.assertEqual(atom_nodes(self.service, project), [])
+                self.assertEqual(len(closed_for(self.service, project, "type")), 1)
+                self._assert_queue_empty(project)
+
+    def test_review_mode_still_queues_every_atom(self) -> None:
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        for template, confidence in itertools.product(TURN_TEMPLATES, (0.9, 0.6)):
+            with self.subTest(template=template, confidence=confidence):
+                project = new_project()
+                enqueue_atoms(self.service, [RATE_5000], project=project, template=template, confidence=confidence)
+                self.assertEqual(atom_nodes(self.service, project), [])
+                self.assertEqual([item["status"] for item in candidates_of(self.service, project)], ["candidate"])
+                self.assertEqual(len(queued_atoms(self.service, project)), 1)
+
+    def test_a_fact_rejected_by_a_person_stays_rejected_in_auto_mode(self) -> None:
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project)
+        queued = queued_atoms(self.service, project)
+        self.assertEqual(len(queued), 1)
+        self.service.reject_memory_candidate(queued[0]["id"], {"reason": "not durable"})
+        self.service.update_settings({"memory_capture": {"mode": "auto"}})
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-2")
+        self.assertEqual(atom_nodes(self.service, project), [])
+        self._assert_queue_empty(project)
+
+    def test_candidate_closed_by_another_path_is_not_promoted(self) -> None:
+        repository = self.service.repository
+        real_upsert = repository.upsert_memory_candidate
+        project = new_project()
+
+        def upsert_then_reject_elsewhere(candidate: dict[str, Any]) -> dict[str, Any]:
+            saved = real_upsert(candidate)
+            # Review (or the TTL sweep) decides the very card the turn just opened.
+            repository.update_memory_candidate({**saved, "status": "rejected", "reject_reason": "rejected in review"})
+            return saved
+
+        with mock.patch.object(repository, "upsert_memory_candidate", side_effect=upsert_then_reject_elsewhere):
+            enqueue_atoms(self.service, [RATE_5000], project=project)
+        self.assertEqual(atom_nodes(self.service, project), [], "a decided candidate writes nothing")
+        decided = candidates_of(self.service, project)
+        self.assertEqual([(item["status"], item["reject_reason"]) for item in decided], [("rejected", "rejected in review")])
+        self.assertFalse(decided[0].get("promoted_node_id"))
+        self._assert_queue_empty(project)
+
+    def test_candidate_status_change_is_a_compare_and_swap(self) -> None:
+        # Seam of docs/notes/auto-capture-no-queue.md section 5:
+        # repository.transition_memory_candidate(candidate, expected="candidate") is UPDATE ... WHERE id = ? AND status = expected.
+        repository = self.service.repository
+        self.assertTrue(
+            hasattr(repository, "transition_memory_candidate"),
+            "missing seam: repository.transition_memory_candidate(candidate, expected='candidate')",
+        )
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project)
+        stale = queued_atoms(self.service, project)[0]
+        decided = repository.transition_memory_candidate({**stale, "status": "rejected", "reject_reason": "rejected in review"}, expected="candidate")
+        self.assertEqual(decided["status"], "rejected")
+        with self.assertRaises(Exception):  # noqa: B017 - the exception type is the implementation's choice
+            repository.transition_memory_candidate({**stale, "status": "promoted", "promoted_node_id": "node_x"}, expected="candidate")
+        stored = repository.get_memory_candidate(stale["id"])
+        assert stored is not None
+        self.assertEqual((stored["status"], stored["reject_reason"]), ("rejected", "rejected in review"))
+        self.assertFalse(stored.get("promoted_node_id"))
+
+    def test_two_concurrent_replacements_of_one_head_leave_one_live_head(self) -> None:
+        project = new_project()
+        stored = self._store(RATE_5000, project)
+        service = self.service
+        real_gate = service._gate_decision  # noqa: SLF001
+        both_decided = threading.Barrier(2)
+        waited = threading.local()
+        raced: list[int] = []
+
+        def gate_then_wait(*args: Any, **kwargs: Any) -> Any:
+            decided = real_gate(*args, **kwargs)
+            if not getattr(waited, "done", False):
+                waited.done = True
+                try:
+                    both_decided.wait(timeout=2)  # both writers decided on the same head before either writes
+                    raced.append(threading.get_ident())
+                except threading.BrokenBarrierError:
+                    pass
+            return decided
+
+        errors: list[BaseException] = []
+
+        def capture(text: str, chat: str) -> None:
+            try:
+                enqueue_atoms(service, [text], project=project, chat=chat)
+            except BaseException as exc:  # noqa: BLE001 - reported by the main thread
+                errors.append(exc)
+
+        with mock.patch.object(service, "_gate_decision", side_effect=gate_then_wait):
+            threads = [threading.Thread(target=capture, args=(RATE_7000, "chat-2")), threading.Thread(target=capture, args=(RATE_9000, "chat-3"))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        heads = live_atoms(self.service, project)
+        self.assertEqual(len(heads), 1, [node.text[-30:] for node in heads])
+        self.assertNotEqual(heads[0].id, stored.id, "the old head was replaced")
+        self.assertEqual([target for _, target in supersedes_edges(self.service)].count(stored.id), 1, "the old head is replaced once")
+        self.assertEqual([item["status"] for item in candidates_of(self.service, project, "candidate")], [])
+        self._assert_queue_empty(project)
+        self.assertEqual(len(raced), 2, "premise: both writers took their decision on the same head before either wrote")
+
 
 class CallerProjectCaptureTests(unittest.TestCase):
     """Auto-accept runs the gate under the project the capture ran under."""
@@ -335,19 +858,101 @@ class CallerProjectCaptureTests(unittest.TestCase):
         self.assertEqual(service.memory_capture_stats(project_id="project_a")["auto_saved"], before)
         held = service.repository.list_memory_candidates(project_id="project_a", status="rejected", limit=50)
         self.assertEqual({item["metadata"]["template"] for item in held}, {"chat_session_atom", "mcp_turn_atom"})
-        # Atoms below the auto threshold still queue for review; held ones are neither saved nor queued.
+        # Held atoms are neither saved nor queued (auto mode queues nothing, so no such event at all).
         logged = {
             str((event.get("metadata") or {}).get("candidate_id"))
             for event in service.repository.list_keeper_events(project_id="project_a", limit=200)
             if event.get("status") in {"auto_accepted", "candidate_created"}
         }
-        self.assertTrue(logged)
         self.assertFalse(logged & {item["id"] for item in held})
         for candidate in held:
             self.assertEqual(candidate["metadata"]["dedup_held_by"], held_node.id)
             self.assertNotIn("auto_accepted", candidate["metadata"])
             with self.assertRaisesRegex(ValueError, "not auto-captured"):
                 service.undo_auto_capture({"candidate_id": candidate["id"]})
+
+    # -- auto mode isolation: a project's capture never changes a node another project owns ---------------
+    def _shared_preference(self, service: ArchitectOSService) -> MemoryNode:
+        """A global (visible to every project) fact that project_a owns."""
+        enqueue_atoms(service, [PREFERENCE], project="project_a", kind="user", node_type="Preference")
+        stored = atom_nodes(service)
+        self.assertEqual([(node.scope, node.author_project_id) for node in stored], [("global", "project_a")])
+        return stored[0]
+
+    def _capture_for_b(self, service: ArchitectOSService, text: str, template: str, *, caller: Any = "project_b", chat: str = "chat-b") -> None:
+        enqueue_atoms(service, [text], project="project_b", template=template, kind="user", node_type="Preference", chat=chat, caller=caller)
+
+    def _service_for(self, name: str) -> ArchitectOSService:
+        return ArchitectOSService(Path(self._tmp.name) / name)
+
+    def test_zero_edit_restatement_of_a_shared_fact_of_another_project_is_held(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                service = self._service_for(f"held-{template}")
+                shared = self._shared_preference(service)
+                before = node_view(service, shared.id)
+                for chat in ("chat-b1", "chat-b2"):
+                    self._capture_for_b(service, PREFERENCE, template, chat=chat)
+                    self.assertEqual([node.id for node in atom_nodes(service)], [shared.id], chat)
+                    self.assertEqual(node_view(service, shared.id), before)
+                    self.assertEqual(queued_atoms(service, "project_b"), [])
+                held = candidates_of(service, "project_b", "rejected")
+                self.assertGreaterEqual(len(held), 1)
+                holders = {
+                    item["metadata"].get("dedup_held_by") or (item["metadata"].get("auto_capture") or {}).get("target_id")
+                    for item in held
+                }
+                self.assertEqual(holders, {shared.id})
+
+    def test_value_change_of_a_shared_fact_of_another_project_is_written_beside_it(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                service = self._service_for(f"beside-{template}")
+                shared = self._shared_preference(service)
+                before = node_view(service, shared.id)
+                self._capture_for_b(service, PREFERENCE.replace("5 short", "7 short"), template)
+                self.assertEqual(node_view(service, shared.id), before, "the foreign node is not changed")
+                own = [node for node in atom_nodes(service) if node.id != shared.id]
+                self.assertEqual(len(own), 1)
+                self.assertTrue(is_live(own[0]))
+                self.assertEqual(own[0].metadata.get("possible_duplicate_of"), shared.id)
+                self.assertEqual((own[0].metadata.get("dedup_suggestion") or {}).get("action"), "update")
+                self.assertEqual(supersedes_edges(service), [])
+                self.assertEqual(queued_atoms(service, "project_b"), [])
+
+    def test_contradiction_of_a_shared_fact_of_another_project_is_rejected(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                service = self._service_for(f"conflict-{template}")
+                shared = self._shared_preference(service)
+                before, edges = node_view(service, shared.id), len(service.repository.list_edges())
+                self._capture_for_b(service, PREFERENCE.replace("I prefer", "I do not prefer"), template)
+                self.assertEqual([node.id for node in atom_nodes(service)], [shared.id])
+                self.assertEqual(node_view(service, shared.id), before)
+                self.assertEqual(len(service.repository.list_edges()), edges)
+                self.assertEqual(len(closed_for(service, "project_b", "conflict")), 1)
+                self.assertEqual(queued_atoms(service, "project_b"), [])
+
+    def test_unbound_capture_owns_by_the_candidates_project_not_by_everyone(self) -> None:
+        # No caller project (a hook from a folder no project owns): the candidate's project is the caller.
+        service = self.service
+        shared = self._shared_preference(service)
+        before = node_view(service, shared.id)
+        self._capture_for_b(service, PREFERENCE.replace("5 short", "7 short"), "chat_session_atom", caller=None)
+        self.assertEqual(node_view(service, shared.id), before, "a node of another project is never replaced")
+        own = [node for node in atom_nodes(service) if node.id != shared.id]
+        self.assertEqual([is_live(node) for node in own], [True])
+        self.assertEqual(own[0].metadata.get("possible_duplicate_of"), shared.id)
+        self.assertEqual(supersedes_edges(service), [])
+        self.assertEqual(queued_atoms(service, "project_b"), [])
+        # The candidate's own project does own its node: the unbound value change replaces it.
+        enqueue_atoms(service, [RATE_5000], project="project_b", chat="chat-b1")
+        old = node_with(service, RATE_5000, "project_b")
+        enqueue_atoms(service, [RATE_9000], project="project_b", chat="chat-b2", caller=None)
+        new = node_with(service, RATE_9000, "project_b")
+        self.assertEqual([node.id for node in live_atoms(service, "project_b")], [new.id])
+        self.assertIn((new.id, old.id), supersedes_edges(service))
+        self.assertEqual(queued_atoms(service, "project_b"), [])
 
     def test_capture_of_a_fact_another_project_stored_saves_nothing(self) -> None:
         # A user preference is a global (projectless) fact: project_b's copy is not project_a's.
