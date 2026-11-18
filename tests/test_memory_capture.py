@@ -1917,6 +1917,18 @@ class CallerProjectCaptureTests(unittest.TestCase):
         self.assertIn((new.id, first[0].id), supersedes_edges(service))
         self.assertEqual(queued_atoms(service, "project_b"), [])
 
+    def test_unbound_capture_never_takes_the_id_of_an_archived_node_of_another_project(self) -> None:
+        # Same label, same scope: the plain id is the archived global node project_a wrote.
+        service = self.service
+        shared = self._shared_preference(service)
+        shared.status = "archived"
+        service.repository.upsert_node(shared)
+        before = node_view(service, shared.id)
+        self._capture_for_b(service, PREFERENCE, "chat_session_atom", caller=None)
+        self.assertEqual(node_view(service, shared.id), before, "project_a's archived node is not written over")
+        own = [node for node in atom_nodes(service) if node.id != shared.id]
+        self.assertEqual([(is_live(node), node.author_project_id) for node in own], [(True, "project_b")])
+
     def test_capture_of_a_fact_another_project_stored_saves_nothing(self) -> None:
         # A user preference is a global (projectless) fact: project_b's copy is not project_a's.
         service = self.service
