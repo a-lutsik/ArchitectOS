@@ -1677,6 +1677,91 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(len(queued_atoms(self.service, project)), 1, "review gets its card")
         self.assertEqual(len(closed_for(self.service, project, "low_confidence")), 1, "the auto drop stays as it was")
 
+    def test_a_head_that_changed_owner_after_the_gate_is_not_replaced(self) -> None:
+        # Same text (the hash matches), another owner: only the in-transaction ownership check stops the replacement.
+        project, other = new_project(), new_project()
+        stored, _ = capture_one(self.service, project, RATE_5000, "chat-1")
+        real_gate = self.service._gate_decision  # noqa: SLF001
+        moved: list[str] = []
+
+        def gate_then_move_the_head(*args: Any, **kwargs: Any) -> Any:
+            decided = real_gate(*args, **kwargs)
+            if not moved:
+                node = self.service.repository.get_node(stored.id)
+                assert node is not None
+                node.project_id = other
+                self.service.repository.upsert_node(node)
+                moved.append(decided[0].action)
+            return decided
+
+        with mock.patch.object(self.service, "_gate_decision", side_effect=gate_then_move_the_head):
+            enqueue_atoms(self.service, [RATE_9000], project=project, chat="chat-2")
+        self.assertEqual(moved, ["update"], "premise: the gate judged a replacement of the head")
+        head = self.service.repository.get_node(stored.id)
+        assert head is not None
+        self.assertTrue(is_live(head), "a node the project no longer owns is never retired")
+        self.assertEqual(supersedes_edges(self.service), [])
+        self.assertEqual([node.text.endswith(RATE_9000) for node in live_atoms(self.service, project)], [True])
+
+    def test_an_mcp_atom_dropped_as_low_confidence_does_not_skip_the_ask_card_in_review(self) -> None:
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project, template="mcp_turn_atom", chat="turn-1", confidence=0.5)
+        self.assertEqual(len(closed_for(self.service, project, "low_confidence")), 1, "setup: dropped in auto")
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        chat = self.service.post_chat_message({"project_id": project, "message": RATE_5000, "provider_id": "local-memory"})
+        fact = {"text": RATE_5000, "type": "Decision", "kind": "project", "confidence": 0.9, "source": "user_statement"}
+        summary = {"has_facts": True, "facts": [fact], "text": f"Session summary: {RATE_5000}", "type": "Decision", "confidence": 0.9}
+        with mock.patch.object(self.service, "_summarize_chat_session", return_value=summary):
+            self.service.finalize_chat_session(chat["chat"]["id"], force=True, trigger="manual")
+        self.assertEqual([item["metadata"]["template"] for item in queued_atoms(self.service, project)], ["chat_session_atom"])
+
+    def test_a_reject_never_overwrites_a_candidate_accepted_since_it_was_read(self) -> None:
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project)
+        stale = queued_atoms(self.service, project)[0]
+        self.service.promote_memory_candidate(stale["id"], caller_project_id=project)
+        with mock.patch.object(self.service.repository, "get_memory_candidate", return_value=dict(stale)):
+            with self.assertRaises(ValueError):
+                self.service.reject_memory_candidate(stale["id"], {"reason": "late click"})
+        stored = self.service.repository.get_memory_candidate(stale["id"])
+        assert stored is not None
+        self.assertEqual(stored["status"], "promoted")
+
+    def test_undo_of_a_fold_refuses_the_event_of_a_later_fold_into_the_same_node(self) -> None:
+        project = new_project()
+        node, first, _ = capture_fold(self.service, project, FOLD_A)
+        fuller = f"{FOLD_A[1]} and logs the duration of every pass"
+        verdict = {"action": "enrich", "confidence": 0.9, "reason": "adds detail", "provider": "test"}
+        with (
+            mock.patch.object(self.service, "_semantic_dedup_scores", return_value={node.id: 0.9}),
+            mock.patch.object(self.service, "_judge_dedup_pair", return_value=verdict),
+        ):
+            _, second = capture_one(self.service, project, fuller, "chat-3")
+        self.assertEqual(second["promoted_node_id"], node.id, "setup: the second fact folds into the same node")
+        row = self.service.repository.get_memory_candidate(first["id"])
+        assert row is not None
+        row["metadata"]["auto_fold_event_id"] = second["metadata"]["auto_fold_event_id"]
+        self.service.repository.update_memory_candidate(row)
+        before = world(self.service)
+        with self.assertRaises(ValueError):
+            self._undo(row)
+        self.assertEqual(world(self.service), before, "the later fold is not reverted under the earlier candidate")
+
+    def test_undo_of_a_replacement_refuses_another_supersedes_edge_of_the_same_node(self) -> None:
+        project = new_project()
+        pair = self._replacement_pair(project)
+        unrelated, _ = capture_one(self.service, project, REDIS, "chat-3")
+        stray = self.service.repository.add_edge(pair["new"].id, unrelated.id, "SUPERSEDES", "project", 0.9)  # a hand-edited store
+        row = self.service.repository.get_memory_candidate(pair["candidate"]["id"])
+        assert row is not None
+        self._point_at(row, pair["old"].id, stray.id)
+        self.service.repository.update_memory_candidate(row)
+        before = world(self.service)
+        with self.assertRaises(ValueError):
+            self._undo(row)
+        self.assertEqual(world(self.service), before)
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")
