@@ -69,20 +69,22 @@ class StorageCandidatesMixin:
         candidate.setdefault("id", stable_id("candidate", candidate["project_id"], candidate["source_type"], candidate["source_ref"], candidate["label"]))
         existing = self.get_memory_candidate(candidate["id"])
         incoming_meta = dict(candidate.get("metadata") or {})
-        if incoming_meta.get("capture_mode") == AUTO_CAPTURE_MODE:
+        auto = incoming_meta.get("capture_mode") == AUTO_CAPTURE_MODE
+        if auto:
             # An auto-capture atom is judged by the dedup gate: only a row that settled the same
             # claim keeps it out, never a decided row of the same origin or subject.
             holder = self._claim_holder(str(candidate["project_id"]), candidate_claim_key(candidate))
             if holder is not None:
                 return holder
-            if existing and existing.get("status") in {"promoted", "rejected"}:
-                # The same fact of the same turn again: the decided row keeps its audit, this capture gets its own.
-                candidate["id"] = stable_id("candidate", str(candidate["project_id"]), existing["id"], uuid4().hex)
-                existing = None
         elif not existing and origin_key:
             existing = self.find_memory_candidate_by_origin(str(candidate["project_id"]), origin_key)
             if existing and existing.get("id"):
                 candidate["id"] = existing["id"]
+        if existing and existing.get("status") in {"promoted", "rejected"} and (auto or auto_capture_outcome(existing) in AUTO_CAPTURE_OPEN_OUTCOMES):
+            # The same fact of the same turn again, to be judged anew (by the gate, or in review after an
+            # auto drop that settled nothing): the decided row keeps its audit, this capture gets its own.
+            candidate["id"] = stable_id("candidate", str(candidate["project_id"]), existing["id"], uuid4().hex)
+            existing = None
         if existing and existing.get("status") in {"promoted", "rejected"} and candidate.get("status") == "candidate":
             # Sticky origins normally stay decided. Revisions (significant content
             # change) must open a fresh review card instead of returning the old one.

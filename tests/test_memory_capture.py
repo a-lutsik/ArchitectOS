@@ -1668,6 +1668,15 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(len(closed_for(self.service, project, "missing_source_ref")), 1)
         self._assert_queue_empty(project)
 
+    def test_a_low_confidence_drop_does_not_keep_the_same_turn_out_of_review(self) -> None:
+        project = new_project()
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-1", confidence=0.5)
+        self.assertEqual(len(closed_for(self.service, project, "low_confidence")), 1, "setup: dropped in auto")
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-1", confidence=0.5)  # the same turn again
+        self.assertEqual(len(queued_atoms(self.service, project)), 1, "review gets its card")
+        self.assertEqual(len(closed_for(self.service, project, "low_confidence")), 1, "the auto drop stays as it was")
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")
