@@ -1057,9 +1057,9 @@ class ChatSessionServiceMixin:
     ) -> dict[str, Any] | None:
         """Write or drop an extracted fact atom at once when the capture policy is ``auto``.
 
-        Only fact atoms (``CHAT_AUTO_ACCEPT_TEMPLATES``) with a source_ref; other
-        cards stay in review. An atom never waits: below ``min_confidence`` or of a
-        type outside ``CHAT_AUTO_ACCEPT_TYPES`` it is dropped, otherwise the dedup
+        Only fact atoms (``CHAT_AUTO_ACCEPT_TEMPLATES``); other cards stay in
+        review. An atom never waits: without a source_ref, below ``min_confidence``
+        or of a type outside ``CHAT_AUTO_ACCEPT_TYPES`` it is dropped, otherwise the dedup
         gate decides (``_write_auto_capture``). A dropped atom is a ``rejected``
         candidate whose ``metadata.auto_capture`` records ``outcome``, ``reason`` and
         ``target_id``. Returns the promote result when memory was written, else None.
@@ -1073,8 +1073,6 @@ class ChatSessionServiceMixin:
             return None
         meta = dict(candidate.get("metadata") or {})
         if str(meta.get("template") or "") not in self.CHAT_AUTO_ACCEPT_TEMPLATES:
-            return None
-        if not str(candidate.get("source_ref") or "").strip():
             return None
         candidate_id = str(candidate.get("id") or "")
         try:
@@ -1098,8 +1096,10 @@ class ChatSessionServiceMixin:
     def _auto_capture_outcome(
         self, candidate: dict[str, Any], policy: dict[str, Any], caller_project_id: str | None
     ) -> dict[str, Any] | None:
-        """Drop the atom below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
+        """Drop the atom without a source turn, below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
         meta = dict(candidate.get("metadata") or {})
+        if not str(candidate.get("source_ref") or "").strip():
+            return self._close_auto_capture(candidate, "missing_source_ref", "the atom names no turn it came from")
         confidence = float(candidate.get("confidence") or 0.0)
         threshold = auto_threshold(policy, str(meta.get("kind") or "project"))
         if confidence < threshold:

@@ -1658,6 +1658,16 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual([item.text.endswith(RATE_5000) for item in live_atoms(self.service, project)], [True])
         self._assert_queue_empty(project)
 
+    def test_an_atom_without_a_source_ref_is_dropped_with_a_reason(self) -> None:
+        project = new_project()
+        candidate = self.service.repository.upsert_memory_candidate(
+            {**self._plain_row(project, RATE_5000), "source_ref": "", "metadata": {**self._plain_row(project, RATE_5000)["metadata"], "capture_mode": "auto"}},
+        )
+        self.service._maybe_auto_accept_chat_candidate(candidate, caller_project_id=project)  # noqa: SLF001
+        self.assertEqual(atom_nodes(self.service, project), [])
+        self.assertEqual(len(closed_for(self.service, project, "missing_source_ref")), 1)
+        self._assert_queue_empty(project)
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")

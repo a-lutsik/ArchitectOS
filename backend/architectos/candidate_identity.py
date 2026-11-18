@@ -46,7 +46,7 @@ AUTO_CAPTURE_MODE = "auto"
 # Auto-capture closures that hold a claim: the same claim is not judged again while the target stays active.
 AUTO_CAPTURE_HOLDING_OUTCOMES = frozenset({"duplicate", "held"})
 # Auto-capture closures that are no verdict on the claim: they never keep a later capture of it out.
-AUTO_CAPTURE_OPEN_OUTCOMES = frozenset({"low_confidence", "conflict", "type", "write_failed"})
+AUTO_CAPTURE_OPEN_OUTCOMES = frozenset({"low_confidence", "conflict", "type", "missing_source_ref", "write_failed"})
 
 
 # The header a chat/MCP fact atom's text starts with; the statement follows it.
