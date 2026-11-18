@@ -78,7 +78,7 @@ def enqueue_atoms(
 
 
 def atom_nodes(service: ArchitectOSService, project_id: str | None = None) -> list[MemoryNode]:
-    """Nodes written from capture atoms (stored as in the graph: active or not), oldest first."""
+    """Nodes written from capture atoms (stored as in the graph: active or not), in store order (``updated_at``, to the second)."""
     nodes = [node for node in service.repository.list_nodes() if (node.metadata or {}).get("template") in ATOM_TEMPLATES]
     return [node for node in nodes if project_id is None or node.project_id == project_id]
 
@@ -669,7 +669,11 @@ class CapturePolicyServiceTests(unittest.TestCase):
         second = self.service.capture_memory_turn("Architecture decision: the API rate limit is 9000 requests per hour.", project_id="project_a")
         self.assertEqual((len(first["auto_accepted"]), first["queued"]), (1, []))
         self.assertEqual((len(second["auto_accepted"]), second["queued"]), (1, []))
-        old, new = atom_nodes(self.service, "project_a")
+        nodes = atom_nodes(self.service, "project_a")
+        self.assertEqual(len(nodes), 2)
+        # By relation, not by position: the store lists nodes by updated_at, to the second.
+        old = next(node for node in nodes if node.metadata.get("superseded_by"))
+        new = next(node for node in nodes if node.id != old.id)
         self.assertTrue(new.text.endswith("9000 requests per hour."))
         self.assertEqual([node.id for node in live_atoms(self.service, "project_a")], [new.id])
         self.assertIn((new.id, old.id), supersedes_edges(self.service))
