@@ -1,6 +1,7 @@
 """Memory revisions when code or fact claims change."""
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -287,6 +288,30 @@ class CodeRevisionIngestTests(unittest.TestCase):
             new = service.promote_memory_candidate(str(saved["id"]))["memory"]
             self.assertNotEqual(new["id"], old["id"])
             self.assertTrue(service.repository.get_node(old["id"]).metadata.get("invalid_at"))
+
+    def test_accept_of_a_revision_supersedes_even_when_linking_fails(self) -> None:
+        # The new node, its SUPERSEDES edge and the candidate status commit together; links are derived and come after.
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ArchitectOSService(Path(tmp))
+            old = self._promote_code(service, OLD_AUTH)
+            meta = build_content_metadata(NEW_AUTH_SIGNATURE, ".py")
+            candidate = {
+                "id": "cand-sig-locked", "project_id": "architectos", "source_type": "code", "source_ref": "auth.py",
+                "label": "Code: auth.py", "type": "Artifact", "scope": "project", "text": "Code file auth.py", "confidence": 0.7,
+                "metadata": {"path": "auth.py", "extension": ".py", "template": "generic", "source_text": NEW_AUTH_SIGNATURE, **meta},
+            }
+            prepared = service.ingestion_engine.prepare_candidates("architectos", [candidate], 1)
+            self.assertTrue(prepared[0]["metadata"].get("revision"), "setup: a revision of the stored file")
+            saved = service.repository.upsert_memory_candidate(prepared[0])
+            with mock.patch.object(service.graph_auto_linker, "link_node", side_effect=sqlite3.OperationalError("database is locked")):
+                new = service.promote_memory_candidate(str(saved["id"]))["memory"]
+            self.assertEqual(service.repository.get_memory_candidate(str(saved["id"]))["status"], "promoted")
+            retired = service.repository.get_node(old["id"])
+            self.assertEqual((bool(retired.metadata.get("invalid_at")), retired.metadata.get("superseded_by")), (True, new["id"]))
+            self.assertIn(
+                (new["id"], old["id"]),
+                [(edge.source, edge.target) for edge in service.repository.list_edges() if edge.type == "SUPERSEDES"],
+            )
 
     def test_fact_same_subject_different_claim_is_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

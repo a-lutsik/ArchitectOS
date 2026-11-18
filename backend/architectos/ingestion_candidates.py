@@ -235,6 +235,9 @@ class IngestionCandidatesMixin:
             elif decision.near_id:
                 # Stored beside a close node, one the caller does not own or mode=suggest: flag it for review.
                 node, _ = self._apply_dedup_relation(node, decision, {"source": "memory_candidate"}, author)
+            superseded = None
+            if is_revision and revision_of and revision_of != node.id:
+                node, superseded = self._apply_revision_supersede(node, revision_of, candidate, caller_project_id)
             candidate["status"] = "promoted"
             candidate["promoted_node_id"] = node.id
             candidate["promoted_at"] = utc_now()
@@ -243,18 +246,21 @@ class IngestionCandidatesMixin:
         node = self.memory_lifecycle.initialize_node(node, "promoted_candidate")
         if nodes_snapshot is not None:
             nodes_snapshot.append(node)
-        self.graph_auto_linker.link_node(
-            node,
-            str(candidate.get("project_id") or "architectos"),
-            hub_cache=hub_cache,
-            existing_edge_ids=existing_edge_ids,
-            nodes_snapshot=nodes_snapshot,
-            project_root_cache=project_root_cache,
-        )
-        self._link_azure_boards_relations(node, candidate, by_work_item=by_work_item)
-        self._link_chat_session_relations(node, candidate)
-        if is_revision and revision_of and revision_of != node.id:
-            node = self._apply_revision_supersede(node, revision_of, candidate, caller_project_id)
+        try:
+            self.graph_auto_linker.link_node(
+                node,
+                str(candidate.get("project_id") or "architectos"),
+                hub_cache=hub_cache,
+                existing_edge_ids=existing_edge_ids,
+                nodes_snapshot=nodes_snapshot,
+                project_root_cache=project_root_cache,
+            )
+            self._link_azure_boards_relations(node, candidate, by_work_item=by_work_item)
+            self._link_chat_session_relations(node, candidate)
+            if superseded is not None:
+                self._mark_related_facts_source_stale(superseded, node, caller_project_id)
+        except Exception as exc:  # noqa: BLE001 - derived links; the node, its supersede and the status are committed
+            _LOG.warning("links of node %s (candidate %s) skipped after the accept: %s", node.id, candidate_id, exc)
         if refresh_duplicates:
             self._schedule_candidate_duplicate_refresh(candidate)
         return {"candidate": candidate, "memory": node.to_dict()}
@@ -322,17 +328,18 @@ class IngestionCandidatesMixin:
 
     def _apply_revision_supersede(
         self, new_node: Any, old_id: str, candidate: dict[str, Any], caller_project_id: str | None = None
-    ) -> Any:
+    ) -> tuple[Any, Any]:
         """Link new revision → old via SUPERSEDES and stamp invalid_at on the predecessor.
 
         Under ``caller_project_id`` a predecessor the project does not own is left
         as is, like a gate ``update`` of it: the new revision is flagged
         ``possible_duplicate_of`` it with an ``update`` suggestion for review.
-        Returns the new node.
+        Returns the new node and the superseded one (None when nothing was
+        superseded); the caller marks the facts about the old one stale.
         """
         old = self.repository.get_node(old_id)
         if not old:
-            return new_node
+            return new_node, None
         if not owned_by(old, caller_project_id):
             _LOG.warning(
                 "revision %s of node %s (project=%s author=%s) not owned by project=%s: not superseded, flagged for review",
@@ -343,7 +350,7 @@ class IngestionCandidatesMixin:
                 reason="revision of a node not owned by the caller project",
             ))
             new_node, _ = self._apply_dedup_relation(new_node, suggestion, {"source": "memory_candidate"}, caller_project_id)
-            return new_node
+            return new_node, None
         try:
             self.create_graph_edge({
                 "source": new_node.id,
@@ -364,8 +371,7 @@ class IngestionCandidatesMixin:
                 meta["superseded_by"] = new_node.id
                 old.metadata = meta
                 self.repository.upsert_node(old)
-        self._mark_related_facts_source_stale(old, new_node, caller_project_id)
-        return new_node
+        return new_node, old
 
     def _mark_related_facts_source_stale(self, old_node: Any, new_node: Any, caller_project_id: str | None = None) -> None:
         """Downrank Lesson/Decision nodes that reference the revised code path (not auto-SUPERSEDES).

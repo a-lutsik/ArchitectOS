@@ -366,7 +366,9 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                 self._link_azure_boards_relations(node, candidate)
             revision_of = str(cand_meta.get("revision_of") or "").strip()
             if is_revision and revision_of and revision_of != node.id:
-                self._apply_revision_supersede(node, revision_of, candidate)
+                node, superseded = self._apply_revision_supersede(node, revision_of, candidate)
+                if superseded is not None:
+                    self._mark_related_facts_source_stale(superseded, node)
             written.append(node)
         return written
 
