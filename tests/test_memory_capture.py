@@ -1636,6 +1636,28 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(len(live_atoms(self.service, project)), 2, "no gate: nothing is judged a repeat")
         self.assertEqual([row for row in stored_rows(self.service, project) if row["status"] != "promoted"], [])
 
+    def test_a_batch_reject_of_an_already_stored_fact_holds_the_claim_only_while_that_node_is_active(self) -> None:
+        # "Reject duplicates" in Review closes cards that repeat a stored node: no verdict on the claim beyond that node.
+        project = new_project()
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-1")
+        stored = self.service.add_memory({"label": "API rate limit", "text": RATE_5000, "type": "Decision", "project_id": project})
+        self.service.ingestion_engine.refresh_candidate_duplicate_flags(project)
+        self.assertEqual(queued_atoms(self.service, project)[0]["metadata"].get("duplicate_of"), stored["id"], "setup: the card repeats the node")
+        rejected = self.service.batch_update_memory_candidates({
+            "project_id": project, "action": "reject", "status": "candidate", "duplicate_only": True, "duplicate_kind": "memory",
+        })
+        self.assertEqual(rejected["rejected"], 1)
+        self.service.update_settings({"memory_capture": {"mode": "auto"}})
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-2")
+        self.assertEqual(atom_nodes(self.service, project), [], "held while the stored node is active")
+        node = self.service.repository.get_node(stored["id"])
+        node.status = "archived"
+        self.service.repository.upsert_node(node)
+        enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-3")
+        self.assertEqual([item.text.endswith(RATE_5000) for item in live_atoms(self.service, project)], [True])
+        self._assert_queue_empty(project)
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")

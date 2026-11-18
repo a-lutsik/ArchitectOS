@@ -168,8 +168,10 @@ class StorageCandidatesMixin:
         """A rejected candidate that keeps ``claim`` out of auto capture, or None.
 
         A person's reject and an undone auto capture hold the claim for good (until
-        purged); a ``duplicate`` or ``held`` closure only while its target is an active,
-        current node. Other auto-capture closures and TTL expiry hold nothing.
+        purged); a ``duplicate`` or ``held`` closure, and a reject of a card flagged
+        as already in memory (Review's "Reject duplicates"), only while that node is
+        active and current. Other auto-capture closures, a reject of a card that
+        repeats another card, and TTL expiry hold nothing.
         """
         if not claim:
             return None
@@ -180,12 +182,14 @@ class StorageCandidatesMixin:
             outcome = auto_capture_outcome(item)
             if meta.get("auto_capture_undone"):
                 return item
-            if outcome in AUTO_CAPTURE_HOLDING_OUTCOMES or (not outcome and meta.get("dedup_held_by")):
-                target = self.get_node(str(dict(meta.get("auto_capture") or {}).get("target_id") or meta.get("dedup_held_by") or ""))
+            stored_in_memory = not outcome and meta.get("duplicate") and meta.get("duplicate_kind") == "memory"
+            if outcome in AUTO_CAPTURE_HOLDING_OUTCOMES or (not outcome and meta.get("dedup_held_by")) or stored_in_memory:
+                target_id = dict(meta.get("auto_capture") or {}).get("target_id") or meta.get("dedup_held_by") or meta.get("duplicate_of")
+                target = self.get_node(str(target_id or ""))
                 if target is not None and target.status == "active" and not dict(target.metadata or {}).get("invalid_at"):
                     return item
                 continue
-            if not outcome and not meta.get("expired_by_ttl"):
+            if not outcome and not meta.get("expired_by_ttl") and not meta.get("duplicate"):
                 return item
         return None
 
