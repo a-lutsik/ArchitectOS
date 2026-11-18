@@ -1522,6 +1522,31 @@ class CapturePolicyServiceTests(unittest.TestCase):
             self.assertNotIn("expired_by_ttl", stored["metadata"])
             self.assertFalse(stored["metadata"].get("duplicate"), "no stale duplicate tags are written over the decision")
 
+    # -- review of stage 2 ---------------------------------------------------------------------------------
+    def test_a_second_process_never_overwrites_a_candidate_the_first_promoted_meanwhile(self) -> None:
+        # Two services on one store capture the same turn (the app and an MCP server); the second reads the
+        # candidate row before the first writes and promotes it, and saves only after that.
+        project = new_project()
+        second = ArchitectOSService(Path(self._tmp.name))
+        real_get = second.repository.get_memory_candidate
+        interleaved: list[str] = []
+
+        def read_then_let_the_first_finish(candidate_id: str) -> dict[str, Any] | None:
+            stored = real_get(candidate_id)
+            if not interleaved:
+                interleaved.append(candidate_id)
+                enqueue_atoms(self.service, [RATE_5000], project=project)
+            return stored
+
+        with mock.patch.object(second.repository, "get_memory_candidate", side_effect=read_then_let_the_first_finish):
+            enqueue_atoms(second, [RATE_5000], project=project)
+        self.assertTrue(interleaved, "premise: the second service read the row before the first promoted it")
+        rows = stored_rows(self.service, project)
+        self.assertEqual([(row["status"], capture_state(row).get("outcome")) for row in rows], [("promoted", "written")])
+        node = atom_nodes(self.service, project)
+        self.assertEqual([item.id for item in node], [rows[0]["promoted_node_id"]])
+        self.assertEqual(self.service.undo_auto_capture({"candidate_id": rows[0]["id"]})["memory"]["status"], "archived")
+
     # -- carried over from stage 2 -----------------------------------------------------------------------
     def test_two_facts_that_share_their_first_240_characters_do_not_suppress_each_other(self) -> None:
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")

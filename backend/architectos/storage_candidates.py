@@ -124,11 +124,27 @@ class StorageCandidatesMixin:
             return existing
         source_col = str(candidate.get("source_type") or "manual").strip() or "manual"
         candidate["source_type"] = source_col
+        values = (candidate["project_id"], source_col, candidate["status"], candidate["updated_at"], json.dumps(candidate, sort_keys=True), candidate["id"])
+        # Write only over the row as it was read: another process may have decided it, or
+        # scheduled a retry of its auto capture, since then.
         with self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO memory_candidates(id, project_id, source_type, status, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)",
-                (candidate["id"], candidate["project_id"], source_col, candidate["status"], candidate["updated_at"], json.dumps(candidate, sort_keys=True)),
-            )
+            if existing is None:
+                cursor = conn.execute(
+                    "INSERT INTO memory_candidates(project_id, source_type, status, updated_at, payload, id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                    values,
+                )
+            else:
+                cursor = conn.execute(
+                    f"UPDATE memory_candidates SET project_id = ?, source_type = ?, status = ?, updated_at = ?, payload = ? "
+                    f"WHERE id = ? AND status = ? AND {_RETRY_STATE} IS ?",
+                    (*values, existing.get("status"), dict(dict(existing.get("metadata") or {}).get("auto_capture") or {}).get("state")),
+                )
+        if cursor.rowcount == 0:
+            stored = self.get_memory_candidate(candidate["id"])
+            if stored is None:
+                return self.upsert_memory_candidate(candidate)
+            _LOG.info("memory candidate %s changed while it was saved (now %s); kept as stored", candidate["id"], stored.get("status"))
+            return stored
         return candidate
 
     def find_memory_candidate_by_origin(self, project_id: str, origin_key: str) -> dict[str, Any] | None:
