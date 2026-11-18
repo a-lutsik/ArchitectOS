@@ -543,6 +543,24 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 self.assertEqual(supersedes_edges(self.service), [])
                 self._assert_queue_empty(project)
 
+    def test_a_value_that_flips_back_never_overwrites_a_replaced_fact(self) -> None:
+        # A replaced fact stays in store as history: a later replacement with the same text takes a new id.
+        long_value = next(row for row in DEDUP_PAIRS if row["id"] == "replace_ru")  # the value sits past the 72-char label
+        for (old_text, new_text), caller in itertools.product(((RATE_5000, RATE_9000), (long_value["a"], long_value["b"])), (_OWN_PROJECT, None)):
+            with self.subTest(old=old_text[:40], caller=caller):
+                project = new_project()
+                retired: set[str] = set()
+                for step in range(5):
+                    enqueue_atoms(self.service, [new_text if step % 2 else old_text], project=project, chat=f"chat-{step}", caller=caller)
+                    nodes = atom_nodes(self.service, project)
+                    self.assertEqual(len(nodes), step + 1, f"step {step}: every replacement is a new node")
+                    self.assertEqual(len([node for node in nodes if is_live(node)]), 1, f"step {step}")
+                    self.assertTrue(retired <= {node.id for node in nodes if node.metadata.get("invalid_at")}, f"step {step}: a replaced fact stays retired")
+                    retired = {node.id for node in nodes if node.metadata.get("invalid_at")}
+                edges = supersedes_edges(self.service)
+                self.assertEqual([edge for edge in edges if edge[::-1] in edges], [])
+                self._assert_queue_empty(project)
+
     def test_value_change_in_a_later_revision_of_the_same_chat_replaces_the_head(self) -> None:
         # An Ask chat is finalized again after the person continued it: same chat, next session revision.
         for template in TURN_TEMPLATES:

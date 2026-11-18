@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -913,12 +913,27 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
         Tombstoned (archived/merged/deleted) nodes keep the former overwrite
         behaviour: re-adding under their label revives the id.
         """
-        existing_id = self.repository.memory_node_id(node_type, label, scope, project_id, interface_id)
-        existing = self.repository.get_node(existing_id)
+        def occupant(salt: str) -> MemoryNode | None:
+            return self.repository.get_node(self.repository.memory_node_id(node_type, label, scope, project_id, interface_id, salt))
+
+        existing = occupant("")
         if existing is None or existing.status != "active":
             return ""
         # Stored text is redacted: the salt never hashes a secret.
-        return content_salt(sanitize_text(text)[0])
+        return self._past_retired(content_salt(sanitize_text(text)[0]), occupant)
+
+    @staticmethod
+    def _past_retired(salt: str, occupant: Callable[[str], MemoryNode | None]) -> str:
+        """``salt``, or the first ``salt~2``, ``salt~3``… whose id no superseded node holds.
+
+        A replaced fact stays in store as history; a later fact with its text (a
+        value that flips back) must not be written over it.
+        """
+        current, index = salt, 1
+        while (node := occupant(current)) is not None and dict(node.metadata or {}).get("invalid_at"):
+            index += 1
+            current = f"{salt}~{index}"
+        return current
 
     def _caller_id_salt(
         self,
@@ -947,7 +962,7 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
         secret lands on the same node.
         Callers hold ``repository.transaction()`` around this and the write.
         """
-        def occupant(salt: str) -> Any:
+        def occupant(salt: str) -> MemoryNode | None:
             return self.repository.get_node(self.repository.memory_node_id(node_type, label, scope, project_id, interface_id, salt))
 
         holder = occupant("")
@@ -961,12 +976,12 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             salt = content_salt(redacted)
             holder = occupant(salt)
             if holder is None or owned_by(holder, caller_project_id):
-                return salt
+                return self._past_retired(salt, occupant)
         _LOG.debug(
             "id of node %s (project=%s author=%s status=%s) is not owned by project=%s; salting with the caller (replace_own=%s)",
             holder.id, holder.project_id, holder.author_project_id, holder.status, caller_project_id, replace_own,
         )
-        salt = f"{caller_project_id}:" if replace_own else f"{caller_project_id}:{content_salt(redacted)}"
+        salt = f"{caller_project_id}:" if replace_own else self._past_retired(f"{caller_project_id}:{content_salt(redacted)}", occupant)
         holder = occupant(salt)
         if holder is not None and not owned_by(holder, caller_project_id):
             # Not reachable through a salt or a label (a "|" in an id part is escaped);
