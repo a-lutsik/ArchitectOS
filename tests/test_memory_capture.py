@@ -1,13 +1,20 @@
 """Memory capture policy (stage A): one extractor, the mode decides a fact's fate."""
 from __future__ import annotations
 
+import io
 import itertools
 import json
+import logging
+import math
+import os
 import re
 import sqlite3
 import tempfile
 import threading
 import unittest
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -15,6 +22,7 @@ from typing import Any
 from unittest import mock
 
 from backend.architectos.chat_session_service import nearest_rank
+from backend.architectos.cli import main as cli_main
 from backend.architectos.memory_capture import (
     DEFAULT_MEMORY_CAPTURE,
     capture_from_legacy,
@@ -24,7 +32,7 @@ from backend.architectos.memory_capture import (
 )
 from backend.architectos.memory_dedup import DedupDecision
 from backend.architectos.models import MemoryNode
-from backend.architectos.server import ArchitectOSHandler
+from backend.architectos.server import ROUTES, ArchitectOSHandler
 from backend.architectos.service import ArchitectOSService
 
 DECISION = "Architecture decision: never commit directly to main."
@@ -1784,6 +1792,28 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 self.assertEqual(len(written), 1, "the other statement is another claim")
                 self._assert_queue_empty(project)
 
+    def test_two_long_facts_of_one_turn_that_share_their_first_240_characters_each_get_a_candidate_of_their_own(self) -> None:
+        # The candidate id and the fact_key are cut at 240 characters: the second fact of one turn overwrote the first.
+        self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")
+        review = new_project()
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        # Review's prepare drops wording this close to a queued card (it would hide the id collision), so it is switched off here.
+        with mock.patch.object(self.service.ingestion_engine, "_find_duplicate", return_value=None):
+            enqueue_atoms(self.service, [LONG_FACT_STAGING, LONG_FACT_PRODUCTION], project=review, chat="chat-1")
+            enqueue_atoms(self.service, [LONG_FACT_STAGING], project=review, chat="chat-1")  # the same turn captured again
+        queued = queued_atoms(self.service, review)
+        self.assertEqual(
+            sorted(item["text"].rsplit(" ", 2)[-2] for item in queued), ["production", "staging"],
+            "one card per statement: the second is not stored over the first, a repeat opens no third",
+        )
+        self.assertEqual(len({item["id"] for item in queued}), 2)
+        self.service.update_settings({"memory_capture": {"mode": "auto"}})
+        auto = new_project()
+        enqueue_atoms(self.service, [LONG_FACT_STAGING, LONG_FACT_PRODUCTION], project=auto, chat="chat-1")
+        rows = candidates_of(self.service, auto)
+        self.assertEqual(len({row["id"] for row in rows}), 2)
+        self.assertEqual(sorted(node.text.rsplit(" ", 2)[-2] for node in live_atoms(self.service, auto)), ["production", "staging"], "both reach the gate")
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
@@ -2134,6 +2164,607 @@ class CallerProjectCaptureTests(unittest.TestCase):
         auto_accept.assert_called_once()
         self.assertEqual(auto_accept.call_args.args[0]["metadata"]["template"], "chat_session_summary")
         self.assertEqual(auto_accept.call_args.kwargs["caller_project_id"], "project_a")
+
+# ---------------------------------------------------------------------------------------------------------
+# Stage 4: the one-time pass over the capture candidates the old review mode left in the queue
+# (docs/notes/auto-capture-no-queue.md section 9). Seams these tests pin (names for the implementer):
+#   service.reprocess_capture_queue(*, dry_run: bool = True, limit: int | None = None, batch: int = 100) -> dict
+#     {"status": "dry_run" | "applied" | "stopped" | "mode_not_auto" | "busy", "dry_run": bool, "processed": int,
+#      "totals": {outcome: count}, "items": [{"candidate_id", "outcome", "target_id"?, "node_id"?}] in processing order,
+#      "backup": {"path": ...} (apply only), "run_id": str}
+#     outcome is the auto_capture outcome the row gets: written, replaced, folded, beside, duplicate, held, conflict,
+#     low_confidence, type, missing_source_ref, or "retry" (technical failure). Every row is decided through
+#     service._auto_capture_outcome(candidate, policy, caller_project_id); the caller is the candidate's own project.
+#   ArchitectOSHandler._post_memory_capture_reprocess + the POST /api/memory/capture/reprocess route; body {"dry_run": bool}
+#     (default true); 409 for mode_not_auto and busy.
+#   cli.main(["capture-reprocess", "--apply"]): root from resolve_project_root() (ARCHITECTOS_ROOT) at call time, the result
+#     dict printed to stdout as JSON, exit code 1 when the status is mode_not_auto or busy.
+#   The lease is a row in the database (a second service on the same root sees it) and is released when the run ends, also
+#   when it dies on an exception that is not an Exception.
+# ---------------------------------------------------------------------------------------------------------
+BILL_20 = 'The "billing" worker pauses its queue after 20 failed health checks in a row'
+BILL_40 = BILL_20.replace("20", "40")
+BILL_40_CURLY = BILL_40.replace('"billing"', "\u201cbilling\u201d")  # the same statement with typographic quotes: zero edit once normalized
+# (key, project, text, chat, enqueue kwargs), in the order the turns happened; created_at follows the same order.
+QUEUE_PLAN: list[tuple[str, str, str, str, dict[str, Any]]] = [
+    ("v1", "project_p", RATE_5000, "chat-v1", {}),
+    ("v2", "project_p", RATE_7000, "chat-v2", {}),
+    ("v3", "project_p", RATE_9000, "chat-v3", {}),
+    ("d1", "project_p", BILL_20, "chat-d1", {}),
+    ("d2", "project_p", BILL_40, "chat-d2", {}),
+    ("d3", "project_p", BILL_40_CURLY, "chat-d3", {}),
+    ("r1", "project_p", REDIS, "chat-r1", {}),
+    ("r2", "project_p", REDIS_NOT, "chat-r2", {}),
+    ("s1", "project_p", CACHE_20, "chat-s", {}),
+    ("s2", "project_p", CACHE_40, "chat-s", {}),
+    ("low", "project_p", "The deploy pipeline keeps build artifacts for fourteen days", "chat-low", {"confidence": 0.5}),
+    ("type", "project_p", "The architecture council meets every second Thursday to review open decisions", "chat-type", {"node_type": "Meeting"}),
+    ("nosrc", "project_p", "The release checklist requires a signed-off changelog before tagging", "", {}),
+    ("held", "project_q", PREFERENCE, "chat-h", {"kind": "user", "node_type": "Preference"}),
+    ("beside", "project_q", PREFERENCE.replace("5 short", "7 short"), "chat-b", {"kind": "user", "node_type": "Preference"}),
+]
+# What each row must end as (the requirement: duplicates and contradictions closed, a changed value replaces the project's
+# own head, the rest is written) and the plan key of the node it points at ("shared" is the global fact project_p owns).
+EXPECTED: dict[str, tuple[str, str | None]] = {
+    "v1": ("written", None), "v2": ("replaced", "v1"), "v3": ("replaced", "v2"),
+    "d1": ("written", None), "d2": ("replaced", "d1"), "d3": ("duplicate", "d2"),
+    "r1": ("written", None), "r2": ("conflict", "r1"),
+    "s1": ("written", None), "s2": ("beside", "s1"),
+    "low": ("low_confidence", None), "type": ("type", None), "nosrc": ("missing_source_ref", None),
+    "held": ("held", "shared"), "beside": ("beside", "shared"),
+}
+KEYS = [key for key, *_ in QUEUE_PLAN]
+FACT_FRAGMENTS = ("API rate limit", "Redis", "billing", "key command", "evicts entries", "health checks")
+
+
+@dataclass
+class OldQueue:
+    ids: dict[str, str]  # plan key -> candidate id
+    shared_id: str  # the global fact project_p owns before the queue is worked
+    untouched: dict[str, dict[str, Any]]  # candidate id -> the row as the old queue left it (not capture, or decided)
+
+
+def stamp_created(service: ArchitectOSService, candidate_id: str, minute: int) -> None:
+    """Fix when the old queue received the row (``created_at`` has a one second resolution, a real queue has a history)."""
+    row = service.repository.get_memory_candidate(candidate_id)
+    assert row is not None
+    row["created_at"] = f"2026-11-01T10:{minute:02d}:00Z"
+    service.repository.update_memory_candidate(row)
+
+
+def other_cards(project: str) -> list[dict[str, Any]]:
+    """Open cards of the old queue that are not capture atoms: a session summary, a rules card, an Azure Boards card."""
+    base = {"project_id": project, "status": "candidate", "type": "Decision", "scope": "project", "confidence": 0.9}
+    return [
+        {**base, "id": "card-summary", "source_type": "chat", "source_ref": "chat-n1", "label": "Session summary: billing retries",
+         "text": "Session summary: the billing retry policy was agreed in the planning chat.", "metadata": {"template": "chat_session_summary", "chat_id": "chat-n1"}},
+        {**base, "id": "card-rules", "source_type": "chat", "source_ref": "chat-n2", "label": "Rules keeper: commit rules",
+         "text": "Rules keeper: commit messages state the reason of a change in the first line.", "metadata": {"template": "rules_keeper", "chat_id": "chat-n2"}},
+        {**base, "id": "card-ado", "source_type": "azure-boards", "source_ref": "4711", "label": "Work item 4711: export timeout",
+         "text": "Work item 4711 asks for a longer timeout of the nightly export.", "metadata": {"work_item_id": "4711", "template": "azure_boards_work_item"}},
+    ]
+
+
+def build_old_queue(service: ArchitectOSService) -> OldQueue:
+    """The queue the old behavior left: capture turns taken in ``review`` mode, then the mode switched to ``auto``.
+
+    Every atom is queued through the real ``_enqueue_session_fact_atoms`` (``mcp_turn_atom``, the caller of the turn is not
+    kept). Review's prepare drops a value change, a contradiction or a repeat of a stored fact before it is queued (probes of
+    the approach note, F1), so a queue holding them came from earlier releases; ``_find_duplicate`` is switched off while
+    building to get such rows. Rows are stamped one minute apart in the order of the turns, the non-atom cards and the rows
+    a person decided come first.
+    """
+    service.update_settings({"memory_capture": {"mode": "review"}})
+    untouched: dict[str, dict[str, Any]] = {}
+    ids: dict[str, str] = {}
+    with mock.patch.object(service.ingestion_engine, "_find_duplicate", return_value=None):
+        for card in other_cards("project_p"):
+            service.repository.upsert_memory_candidate(card)
+            untouched[card["id"]] = card
+        decided: dict[str, str] = {}
+        for name, text in (("accepted", "The staging database is refreshed from production snapshots every Monday morning"),
+                           ("rejected", "Nightly exports are stored in the archive bucket for ninety days")):
+            saved = enqueue_atoms(service, [text], project="project_p", template="mcp_turn_atom", chat=f"chat-{name}", caller=None)
+            assert len(saved) == 1 and saved[0]["status"] == "candidate", f"setup: {name} is queued"
+            decided[name] = saved[0]["id"]
+        service.promote_memory_candidate(decided["accepted"], caller_project_id="project_p")
+        service.reject_memory_candidate(decided["rejected"], {"reason": "not durable"})
+        for key, project, text, chat, kwargs in QUEUE_PLAN:
+            saved = enqueue_atoms(service, [text], project=project, template="mcp_turn_atom", chat=chat, caller=None, **kwargs)
+            assert len(saved) == 1 and saved[0]["status"] == "candidate", f"setup: {key} is queued"
+            ids[key] = saved[0]["id"]
+    for minute, card_id in enumerate(list(untouched) + list(decided.values())):
+        stamp_created(service, card_id, minute)
+    for minute, key in enumerate(KEYS, start=10):
+        stamp_created(service, ids[key], minute)
+    for card_id in untouched:
+        row = service.repository.get_memory_candidate(card_id)
+        assert row is not None
+        untouched[card_id] = row
+    untouched.update({card_id: service.repository.get_memory_candidate(card_id) for card_id in decided.values()})
+    service.update_settings({"memory_capture": {"mode": "auto"}})
+    # A live turn of project_p wrote a global fact after project_q's cards were queued (review's prepare would not queue them
+    # once it exists: an identical statement of a live origin is dropped there).
+    enqueue_atoms(service, [PREFERENCE], project="project_p", kind="user", node_type="Preference", chat="chat-a")
+    shared = [node for node in atom_nodes(service) if node.scope == "global"]
+    assert [node.author_project_id for node in shared] == ["project_p"], "setup: project_p owns a shared fact"
+    return OldQueue(ids=ids, shared_id=shared[0].id, untouched={card_id: dict(row) for card_id, row in untouched.items()})
+
+
+def db_dump(service: ArchitectOSService) -> str:
+    """Everything the database holds (every table), as SQL text: equal dumps mean nothing was written."""
+    with service.repository._connect() as conn:  # noqa: SLF001
+        return "\n".join(conn.iterdump())
+
+
+def backup_files(root: Path) -> list[Path]:
+    return sorted((root / "backups").glob("architectos-*.db"))
+
+
+def plan_view(result: dict[str, Any]) -> list[tuple[str, str, str]]:
+    return [(item["candidate_id"], item["outcome"], item.get("target_id") or "") for item in result["items"]]
+
+
+def end_state(service: ArchitectOSService) -> dict[str, Any]:
+    """What a pass leaves behind, free of clocks: every candidate row's fate, every node's liveness, every edge."""
+    rows = {}
+    for project in ("project_p", "project_q"):
+        for row in stored_rows(service, project):
+            state = capture_state(row)
+            rows[row["id"]] = (row["status"], state.get("outcome"), state.get("target_id"), row.get("promoted_node_id"), state.get("state"))
+    nodes = {node.id: (node.status, bool(node.metadata.get("invalid_at")), node.metadata.get("superseded_by")) for node in service.repository.list_nodes()}
+    return {"rows": rows, "nodes": nodes, "edges": sorted((edge.source, edge.target, edge.type) for edge in service.repository.list_edges())}
+
+
+def decisions_of(service: ArchitectOSService, after: Any = None) -> tuple[list[str], Any]:
+    """Patch for ``_auto_capture_outcome``: the candidate ids it decides, in order; ``after(n)`` runs once n are decided."""
+    real = service._auto_capture_outcome  # noqa: SLF001
+    order: list[str] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        candidate = args[0] if args else kwargs["candidate"]
+        try:
+            result = real(*args, **kwargs)
+        finally:
+            order.append(str(candidate["id"]))
+        if after is not None:
+            after(len(order))
+        return result
+
+    return order, mock.patch.object(service, "_auto_capture_outcome", side_effect=spy)
+
+
+class CaptureQueueReprocessTests(unittest.TestCase):
+    """The one-time pass over open capture candidates by the ``auto`` rules.
+
+    A new class: the fixture is a queue filled in ``review`` mode and then switched to ``auto`` (the state the user's database is
+    in), which no existing class sets up; it is also built twice (an uninterrupted twin) where a run is compared with another.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "main"
+        self.service = ArchitectOSService(self.root)
+        self.queue = build_old_queue(self.service)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _reprocess(self, service: ArchitectOSService | None = None, **kwargs: Any) -> dict[str, Any]:
+        target = service or self.service
+        self.assertTrue(
+            hasattr(target, "reprocess_capture_queue"),
+            "missing seam: service.reprocess_capture_queue(*, dry_run=True, limit=None, batch=100) -> dict",
+        )
+        return target.reprocess_capture_queue(**kwargs)
+
+    def _rows(self) -> dict[str, dict[str, Any]]:
+        """The stored row of every plan key."""
+        rows = {}
+        for key, candidate_id in self.queue.ids.items():
+            row = self.service.repository.get_memory_candidate(candidate_id)
+            assert row is not None
+            rows[key] = row
+        return rows
+
+    def _twin(self, name: str = "twin") -> ArchitectOSService:
+        twin = ArchitectOSService(Path(self._tmp.name) / name)
+        build_old_queue(twin)
+        return twin
+
+    def _expected_outcomes(self) -> list[tuple[str, str]]:
+        return [(self.queue.ids[key], EXPECTED[key][0]) for key in KEYS]
+
+    # -- dry run ---------------------------------------------------------------------------------------------
+    def test_dry_run_is_the_default_writes_nothing_and_returns_the_exact_plan(self) -> None:
+        before = db_dump(self.service)
+        result = self._reprocess()
+        self.assertEqual(db_dump(self.service), before, "not a row, node, edge, setting or event is written")
+        self.assertEqual(backup_files(self.root), [], "a dry run leaves no backup behind")
+        self.assertEqual((result["status"], result["dry_run"], result["processed"]), ("dry_run", True, len(KEYS)))
+        self.assertEqual([(item["candidate_id"], item["outcome"]) for item in result["items"]], self._expected_outcomes(), "in (created_at, id) order")
+        self.assertEqual(dict(result["totals"]), dict(Counter(outcome for outcome, _ in EXPECTED.values())))
+        # The same default through the explicit flag, and a plan that is repeatable.
+        self.assertEqual(plan_view(self._reprocess(dry_run=True)), plan_view(result))
+        self.assertEqual(db_dump(self.service), before)
+
+    def test_the_plan_is_what_apply_then_does_on_the_same_data(self) -> None:
+        plan = self._reprocess()
+        applied = self._reprocess(dry_run=False)
+        self.assertEqual((applied["status"], applied["dry_run"], applied["processed"]), ("applied", False, len(KEYS)))
+        self.assertEqual(plan_view(applied), plan_view(plan), "chains included: v2 replaces v1's node, v3 replaces v2's, d3 repeats d2's")
+        self.assertEqual(dict(applied["totals"]), dict(plan["totals"]))
+        rows = self._rows()
+        for key, (outcome, target_key) in EXPECTED.items():
+            with self.subTest(key=key):
+                state = capture_state(rows[key])
+                self.assertEqual(state.get("outcome"), outcome)
+                want = self.queue.shared_id if target_key == "shared" else (rows[target_key].get("promoted_node_id") if target_key else None)
+                self.assertEqual(state.get("target_id"), want, "points at the node the earlier row wrote, or at the shared fact")
+                self.assertEqual(rows[key]["status"], "promoted" if outcome in {"written", "replaced", "beside"} else "rejected")
+        by_id = {item["candidate_id"]: item for item in applied["items"]}
+        self.assertEqual(by_id[self.queue.ids["v2"]]["target_id"], rows["v1"]["promoted_node_id"], "the plan names the old node it replaces")
+
+    def test_every_row_ends_as_a_live_auto_turn_would_have_decided_it(self) -> None:
+        live = ArchitectOSService(Path(self._tmp.name) / "live")
+        enqueue_atoms(live, [PREFERENCE], project="project_p", kind="user", node_type="Preference", chat="chat-a")
+        for key, project, text, chat, kwargs in QUEUE_PLAN:
+            enqueue_atoms(live, [text], project=project, template="mcp_turn_atom", chat=chat, caller=None, **kwargs)
+        control = {}
+        for key in KEYS:
+            row = live.repository.get_memory_candidate(self.queue.ids[key])
+            assert row is not None, f"control: {key} was captured live"
+            control[key] = capture_state(row).get("outcome")
+        self.assertEqual(control, {key: EXPECTED[key][0] for key in KEYS}, "control: the table is what a live turn does")
+        applied = self._reprocess(dry_run=False)
+        self.assertEqual({key: outcome for key, (_, outcome, _) in zip(KEYS, plan_view(applied))}, control)
+        live_texts = {node.text.rsplit("\n", 1)[-1] for node in live_atoms(self.service)}
+        self.assertEqual(live_texts, {node.text.rsplit("\n", 1)[-1] for node in live_atoms(live)} | {
+            "The staging database is refreshed from production snapshots every Monday morning",
+        }, "the same facts are alive (plus the one a person accepted in review)")
+
+    # -- apply -----------------------------------------------------------------------------------------------
+    def test_apply_leaves_no_capture_card_in_the_queue_and_writes_the_chains_as_one_head_each(self) -> None:
+        self._reprocess(dry_run=False)
+        for project in ("project_p", "project_q"):
+            self.assertEqual(queued_atoms(self.service, project), [], project)
+        rows = self._rows()
+        node = lambda key: self.service.repository.get_node(rows[key]["promoted_node_id"])  # noqa: E731
+        self.assertEqual([is_live(node(key)) for key in ("v1", "v2", "v3")], [False, False, True], "one head of the value chain")
+        self.assertEqual([is_live(node(key)) for key in ("d1", "d2")], [False, True])
+        self.assertEqual(sorted(supersedes_edges(self.service)), sorted([
+            (node("v2").id, node("v1").id), (node("v3").id, node("v2").id), (node("d2").id, node("d1").id),
+        ]))
+        self.assertTrue(all(is_live(node(key)) for key in ("r1", "s1", "s2", "beside")))
+        texts = [item.text.rsplit("\n", 1)[-1] for item in live_atoms(self.service, "project_p")]
+        self.assertEqual(texts.count(REDIS), 1)
+        self.assertNotIn(REDIS_NOT, texts)
+
+    def test_apply_creates_the_backup_before_the_first_candidate_is_decided(self) -> None:
+        seen: list[list[Path]] = []
+        order, patched = decisions_of(self.service)
+        real = self.service._auto_capture_outcome  # noqa: SLF001
+
+        def first_check(*args: Any, **kwargs: Any) -> Any:
+            if not seen:
+                seen.append(backup_files(self.root))
+            return real(*args, **kwargs)
+
+        with patched, mock.patch.object(self.service, "_auto_capture_outcome", side_effect=first_check):
+            result = self._reprocess(dry_run=False)
+        self.assertEqual(len(seen[0]), 1, "the backup is already there when the first row is decided")
+        backup = Path(result["backup"]["path"])
+        self.assertEqual(backup_files(self.root), [backup])
+        self.assertTrue(backup.is_file())
+        with sqlite3.connect(backup) as conn:
+            open_atoms = conn.execute(
+                "SELECT count(*) FROM memory_candidates WHERE status = 'candidate' AND json_extract(payload, '$.metadata.template') = 'mcp_turn_atom'"
+            ).fetchone()[0]
+        self.assertEqual(open_atoms, len(KEYS), "the backup holds the queue as it was before the pass")
+
+    def test_rows_that_are_not_open_capture_atoms_are_left_exactly_as_they_were(self) -> None:
+        self.assertEqual(
+            sorted(row["status"] for row in self.queue.untouched.values()), ["candidate"] * 3 + ["promoted", "rejected"],
+            "setup: three open cards of other templates and two atoms a person decided",
+        )
+        result = self._reprocess(dry_run=False)
+        self.assertFalse({item["candidate_id"] for item in result["items"]} & set(self.queue.untouched), "not even looked at")
+        for card_id, row in self.queue.untouched.items():
+            with self.subTest(card=card_id):
+                self.assertEqual(self.service.repository.get_memory_candidate(card_id), row)
+
+    def test_a_second_apply_changes_nothing_and_reports_zero_processed(self) -> None:
+        self._reprocess(dry_run=False)
+        after_first = world(self.service)
+        again = self._reprocess(dry_run=False)
+        self.assertEqual((again["status"], again["processed"], again["items"]), ("applied", 0, []))
+        self.assertEqual(self._reprocess()["processed"], 0, "nothing is left to plan")
+        self.assertEqual(world(self.service), after_first)
+
+    def test_a_project_never_changes_a_node_another_project_owns(self) -> None:
+        shared_before = node_view(self.service, self.queue.shared_id)
+        applied = self._reprocess(dry_run=False)
+        self.assertEqual(node_view(self.service, self.queue.shared_id), shared_before, "the global fact of project_p is untouched")
+        by_key = dict(zip(KEYS, applied["items"]))
+        self.assertEqual((by_key["held"]["outcome"], by_key["held"]["target_id"]), ("held", self.queue.shared_id), "project_q's exact restatement is held")
+        self.assertEqual((by_key["beside"]["outcome"], by_key["beside"]["target_id"]), ("beside", self.queue.shared_id))
+        own = [node for node in live_atoms(self.service) if node.author_project_id == "project_q"]
+        self.assertEqual(len(own), 1, "project_q's changed value is a fact of its own")
+        self.assertEqual(own[0].metadata.get("possible_duplicate_of"), self.queue.shared_id)
+        self.assertFalse([edge for edge in supersedes_edges(self.service) if self.queue.shared_id in edge])
+        # project_p's own value chain was replaced although the old queue did not keep who captured it.
+        self.assertEqual(by_key["v2"]["outcome"], "replaced")
+
+    def test_a_queue_built_by_real_review_turns_is_reprocessed(self) -> None:
+        service = ArchitectOSService(Path(self._tmp.name) / "turns")
+        service.update_settings({"memory_capture": {"mode": "review"}})
+        project = new_project()
+        for text in (DECISION, CONSTRAINT):
+            service.capture_memory_turn(text, project_id=project)
+        queued = queued_atoms(service, project)
+        self.assertGreaterEqual(len(queued), 2, "setup: the turns queued their atoms the old way")
+        self.assertEqual(live_atoms(service, project), [])
+        service.update_settings({"memory_capture": {"mode": "auto"}})
+        result = self._reprocess(service, dry_run=False)
+        self.assertEqual({item["outcome"] for item in result["items"]}, {"written"})
+        self.assertEqual(queued_atoms(service, project), [])
+        self.assertEqual(len(live_atoms(service, project)), len(queued))
+
+    # -- order, batches, limit -------------------------------------------------------------------------------
+    def test_rows_are_decided_in_created_at_then_id_order_batch_by_batch_without_skipping_any(self) -> None:
+        service = ArchitectOSService(Path(self._tmp.name) / "order")
+        service.update_settings({"memory_capture": {"mode": "review"}})
+        facts = [(RATE_5000, "project_p"), (REDIS, "project_q"), (BILL_20, "project_p"), (CACHE_20, "project_r"), (FOLD_A[0], "project_q"),
+                 (FOLD_B[0], "project_r"), (FOLD_C[0], "project_p")]
+        ids = []
+        for number, (text, project) in enumerate(facts):
+            saved = enqueue_atoms(service, [text], project=project, template="mcp_turn_atom", chat=f"chat-{number}", caller=None)
+            ids.append(saved[0]["id"])
+        for number, candidate_id in enumerate(ids):
+            stamp_created(service, candidate_id, 5 if number % 2 == 0 else 6 + number)  # four rows share one second: the id breaks the tie
+        service.update_settings({"memory_capture": {"mode": "auto"}})
+        rows = [service.repository.get_memory_candidate(candidate_id) for candidate_id in ids]
+        want = [row["id"] for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))]
+        order, patched = decisions_of(service)
+        with patched:
+            result = self._reprocess(service, dry_run=False, batch=3)
+        self.assertEqual(order, want)
+        self.assertEqual([item["candidate_id"] for item in result["items"]], want)
+        self.assertEqual({row["status"] for row in (service.repository.get_memory_candidate(i) for i in ids)}, {"promoted"}, "no row is skipped as the queue shrinks")
+
+    def test_limit_stops_after_that_many_rows_and_the_rest_is_still_open(self) -> None:
+        full = self._reprocess()
+        limited_plan = self._reprocess(limit=3)
+        self.assertEqual(plan_view(limited_plan), plan_view(full)[:3])
+        applied = self._reprocess(dry_run=False, limit=3)
+        self.assertEqual((applied["status"], applied["processed"]), ("applied", 3))
+        self.assertEqual(plan_view(applied), plan_view(full)[:3])
+        self.assertEqual(len(queued_atoms(self.service, "project_p")) + len(queued_atoms(self.service, "project_q")), len(KEYS) - 3)
+        rest = self._reprocess(dry_run=False)
+        self.assertEqual(plan_view(rest), plan_view(full)[3:])
+
+    # -- mode guard ------------------------------------------------------------------------------------------
+    def test_a_mode_other_than_auto_processes_nothing(self) -> None:
+        for mode in ("review", "off"):
+            for dry_run in (True, False):
+                with self.subTest(mode=mode, dry_run=dry_run):
+                    self.service.update_settings({"memory_capture": {"mode": mode}})
+                    before = db_dump(self.service)
+                    result = self._reprocess(dry_run=dry_run)
+                    self.assertEqual((result["status"], result["processed"]), ("mode_not_auto", 0))
+                    self.assertEqual(db_dump(self.service), before)
+                    self.assertEqual(backup_files(self.root), [])
+
+    def test_switching_to_review_in_the_middle_stops_the_run_and_a_resume_ends_as_an_uninterrupted_run(self) -> None:
+        twin = self._twin()
+        self._reprocess(twin, dry_run=False)
+
+        def to_review(done: int) -> None:
+            if done == 2:
+                self.service.update_settings({"memory_capture": {"mode": "review"}})
+
+        order, patched = decisions_of(self.service, after=to_review)
+        with patched:
+            stopped = self._reprocess(dry_run=False, batch=2)
+        self.assertEqual((stopped["status"], stopped["processed"]), ("stopped", 2), "the mode is checked before every batch")
+        self.assertEqual(len(order), 2)
+        left = len(queued_atoms(self.service, "project_p")) + len(queued_atoms(self.service, "project_q"))
+        self.assertEqual(left, len(KEYS) - 2, "no row of the next batch was touched")
+        self.service.update_settings({"memory_capture": {"mode": "auto"}})
+        resumed = self._reprocess(dry_run=False, batch=2)
+        self.assertEqual((resumed["status"], resumed["processed"]), ("applied", len(KEYS) - 2))
+        self.assertEqual(end_state(self.service), end_state(twin))
+
+    # -- concurrency -----------------------------------------------------------------------------------------
+    def test_a_second_apply_while_one_runs_is_refused_as_busy_and_the_lease_is_released_after(self) -> None:
+        other = ArchitectOSService(self.root)  # another process on the same database
+        seen: list[dict[str, Any]] = []
+
+        def second_run(done: int) -> None:
+            if done == 1:
+                seen.append(self._reprocess(other, dry_run=False))
+
+        order, patched = decisions_of(self.service, after=second_run)
+        with patched:
+            first = self._reprocess(dry_run=False)
+        self.assertEqual((seen[0]["status"], seen[0]["processed"]), ("busy", 0))
+        self.assertEqual((first["status"], first["processed"]), ("applied", len(KEYS)), "the first run is not disturbed")
+        self.assertEqual(len(order), len(KEYS))
+        self.assertEqual(self._reprocess(other, dry_run=False)["status"], "applied", "the lease is gone once the run has ended")
+
+    def test_a_lease_left_by_a_run_that_died_is_taken_over_once_it_has_expired(self) -> None:
+        other = ArchitectOSService(self.root)
+        self.assertTrue(other.repository.acquire_setting_lease("capture_reprocess_lock", "live-run", 600), "setup: a run that is alive")
+        self.assertEqual(self._reprocess(dry_run=False)["status"], "busy")
+        self.assertEqual(len(queued_atoms(self.service, "project_p")) + len(queued_atoms(self.service, "project_q")), len(KEYS), "nothing decided")
+        other.repository.release_setting_lease("capture_reprocess_lock", "live-run")
+        self.assertTrue(other.repository.acquire_setting_lease("capture_reprocess_lock", "dead-run", -1), "setup: a run that died, its lease expired")
+        self.assertEqual(self._reprocess(dry_run=False)["status"], "applied")
+        self.assertFalse(other.repository.renew_setting_lease("capture_reprocess_lock", "dead-run", 600), "the dead run's lease was released with the new one")
+
+    def test_a_live_capture_turn_during_the_pass_leaves_each_fact_written_once(self) -> None:
+        other = ArchitectOSService(self.root)  # the MCP process taking a turn while the pass runs
+
+        def live_turns(done: int) -> None:
+            if done == 1:
+                enqueue_atoms(other, [RATE_5000], project="project_p", template="mcp_turn_atom", chat="live-1")  # the row just decided
+                enqueue_atoms(other, [REDIS], project="project_p", template="mcp_turn_atom", chat="live-2")  # a row still waiting
+
+        order, patched = decisions_of(self.service, after=live_turns)
+        with patched:
+            self._reprocess(dry_run=False)
+        texts = [node.text.rsplit("\n", 1)[-1] for node in live_atoms(self.service, "project_p")]
+        self.assertEqual(texts.count(RATE_9000), 1, "the value chain still ends in one head")
+        self.assertEqual(texts.count(REDIS), 1, "the fact a live turn wrote first is not written again by the queue")
+        rows = self._rows()
+        self.assertEqual(capture_state(rows["r1"]).get("outcome"), "duplicate", "the queued copy is closed as a duplicate of the live node")
+        self.assertEqual(capture_state(rows["r2"]).get("outcome"), "conflict")
+        live_rows = [row for row in stored_rows(self.service, "project_p") if row["source_ref"] in {"live-1", "live-2"}]
+        self.assertEqual(sorted(row["status"] for row in live_rows), ["promoted", "rejected"], "the turn's repeat of a decided row is closed as a duplicate")
+        self.assertEqual(queued_atoms(self.service, "project_p"), [])
+
+    # -- failures --------------------------------------------------------------------------------------------
+    def test_a_technical_failure_of_one_row_schedules_its_retry_and_the_run_goes_on(self) -> None:
+        real_add_node = self.service.repository.add_node
+
+        def flaky(*args: Any, **kwargs: Any) -> Any:
+            text = kwargs["text"] if "text" in kwargs else args[3]
+            if str(text).endswith(RATE_7000):
+                raise locked()
+            return real_add_node(*args, **kwargs)
+
+        def runaway(done: int) -> None:
+            self.assertLess(done, 60, "the pass keeps coming back to a row it has already left")
+
+        order, patched = decisions_of(self.service, after=runaway)
+        with patched, mock.patch.object(self.service.repository, "add_node", side_effect=flaky):
+            result = self._reprocess(dry_run=False)
+        self.assertEqual((result["status"], result["processed"]), ("applied", len(KEYS)))
+        outcomes = dict(zip(KEYS, plan_view(result)))
+        self.assertEqual(outcomes["v2"][1], "retry")
+        self.assertEqual(result["totals"].get("retry"), 1)
+        rows = self._rows()
+        state = capture_state(rows["v2"])
+        self.assertEqual((rows["v2"]["status"], state.get("state"), state.get("attempts")), ("candidate", "retry", 1))
+        self.assertEqual(queued_atoms(self.service, "project_p"), [], "a row waiting for its retry is no Review card")
+        # The rows after it were decided as the live path would: v3 finds v1's node as the head.
+        self.assertEqual((outcomes["v3"][1], outcomes["v3"][2]), ("replaced", rows["v1"]["promoted_node_id"]))
+        for key in KEYS:
+            if key not in {"v2", "v3"}:
+                self.assertEqual(rows[key]["status"] != "candidate", True, key)
+        self.assertEqual(len(order), len(KEYS), "every row was decided once, the failed one included")
+        before = self._rows()["v2"]
+        again = self._reprocess(dry_run=False)
+        self.assertEqual(again["processed"], 0, "a row in the retry state belongs to the retry loop, not to the pass")
+        self.assertEqual(self._rows()["v2"], before)
+
+    def test_a_pass_that_dies_midway_continues_from_the_rest_and_ends_as_an_uninterrupted_run(self) -> None:
+        twin = self._twin()
+        self._reprocess(twin, dry_run=False)
+
+        def die(done: int) -> None:
+            if done == 6:
+                raise KeyboardInterrupt  # not an Exception: no handler of the pass may swallow it
+
+        order, patched = decisions_of(self.service, after=die)
+        with patched, self.assertRaises(KeyboardInterrupt):
+            self._reprocess(dry_run=False, batch=4)
+        self.assertEqual(len(order), 6)
+        resumed = self._reprocess(dry_run=False, batch=4)
+        self.assertEqual((resumed["status"], resumed["processed"]), ("applied", len(KEYS) - 6), "the lease died with the run; the rest is what is left")
+        self.assertEqual(end_state(self.service), end_state(twin))
+
+    # -- entry points ----------------------------------------------------------------------------------------
+    def test_the_http_route_defaults_to_a_dry_run_and_applies_on_request(self) -> None:
+        self.assertTrue(
+            any(method == "POST" and pattern.match("/api/memory/capture/reprocess") and handler is getattr(ArchitectOSHandler, "_post_memory_capture_reprocess", None)
+                for method, pattern, handler in ROUTES),
+            "missing seam: POST /api/memory/capture/reprocess -> ArchitectOSHandler._post_memory_capture_reprocess",
+        )
+        before = db_dump(self.service)
+        body, status = call_handler(self.service, "_post_memory_capture_reprocess", {})
+        self.assertEqual((status, body["status"], body["dry_run"], body["processed"]), (HTTPStatus.OK, "dry_run", True, len(KEYS)))
+        self.assertEqual(db_dump(self.service), before)
+        body, status = call_handler(self.service, "_post_memory_capture_reprocess", {"dry_run": True})
+        self.assertEqual((status, body["dry_run"]), (HTTPStatus.OK, True))
+        body, status = call_handler(self.service, "_post_memory_capture_reprocess", {"dry_run": False})
+        self.assertEqual((status, body["status"], body["processed"]), (HTTPStatus.OK, "applied", len(KEYS)))
+        self.assertEqual(queued_atoms(self.service, "project_p"), [])
+
+    def test_the_http_route_answers_409_when_the_mode_is_not_auto_or_a_run_is_in_progress(self) -> None:
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        body, status = call_handler(self.service, "_post_memory_capture_reprocess", {"dry_run": False})
+        self.assertEqual((status, body.get("status")), (HTTPStatus.CONFLICT, "mode_not_auto"))
+        self.service.update_settings({"memory_capture": {"mode": "auto"}})
+        other = ArchitectOSService(self.root)
+        seen: list[tuple[dict[str, Any], HTTPStatus]] = []
+
+        def second_run(done: int) -> None:
+            if done == 1:
+                seen.append(call_handler(other, "_post_memory_capture_reprocess", {"dry_run": False}))
+
+        order, patched = decisions_of(self.service, after=second_run)
+        with patched:
+            self._reprocess(dry_run=False)
+        self.assertEqual((seen[0][1], seen[0][0].get("status")), (HTTPStatus.CONFLICT, "busy"))
+
+    def _cli(self, *argv: str) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"ARCHITECTOS_ROOT": str(self.root)}), redirect_stdout(out), redirect_stderr(err):
+            code = cli_main(["capture-reprocess", *argv])
+        return code, out.getvalue()
+
+    def test_the_cli_subcommand_is_a_dry_run_unless_apply_is_given(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli_main(["help"])
+        self.assertIn("capture-reprocess", out.getvalue())
+        before = db_dump(self.service)
+        code, text = self._cli()
+        self.assertEqual(code, 0)
+        plan = json.loads(text)
+        self.assertEqual((plan["status"], plan["dry_run"], plan["processed"]), ("dry_run", True, len(KEYS)))
+        self.assertEqual(db_dump(self.service), before, "no --apply, no write")
+        code, text = self._cli("--apply")
+        self.assertEqual(code, 0)
+        applied = json.loads(text)
+        self.assertEqual((applied["status"], applied["dry_run"], applied["processed"]), ("applied", False, len(KEYS)))
+        self.assertEqual(queued_atoms(self.service, "project_p"), [])
+        self.assertEqual(len(backup_files(self.root)), 1)
+
+    def test_the_cli_rejects_an_unknown_flag_and_refuses_outside_auto_mode(self) -> None:
+        self.assertEqual(self._cli()[0], 0, "the subcommand exists")
+        with self.assertRaises(SystemExit) as raised:
+            self._cli("--no-such-flag")
+        self.assertEqual(raised.exception.code, 2)
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        before = db_dump(self.service)
+        code, text = self._cli("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(text)["status"], "mode_not_auto")
+        self.assertEqual(db_dump(self.service), before)
+
+    # -- logging ---------------------------------------------------------------------------------------------
+    def test_the_pass_logs_start_batches_and_result_without_the_text_of_a_fact(self) -> None:
+        with self.assertLogs(level="DEBUG") as logs:
+            self._reprocess(dry_run=True)
+            self._reprocess(dry_run=False, batch=4)
+        records = [record for record in logs.records if record.name.startswith("architectos")]
+        info = [record.getMessage() for record in records if record.levelno == logging.INFO and "reprocess" in record.getMessage().lower()]
+        starts = [message for message in info if "dry_run=" in message]
+        self.assertEqual(len(starts), 2, "one INFO start per run")
+        self.assertTrue(any("dry_run=True" in message and f"candidates={len(KEYS)}" in message for message in starts))
+        self.assertTrue(any("dry_run=False" in message and f"candidates={len(KEYS)}" in message for message in starts))
+        results = [message for message in info if "processed=" in message and "duration" in message]
+        self.assertEqual(len(results), 2, "one INFO result with the totals and the duration per run")
+        self.assertTrue(any(f"processed={len(KEYS)}" in message for message in results))
+        batches = [record for record in records if record.levelno == logging.DEBUG and "batch" in record.getMessage().lower() and "reprocess" in record.getMessage().lower()]
+        self.assertGreaterEqual(len(batches), math.ceil(len(KEYS) / 4), "a DEBUG line per batch of the apply")
+        for record in records:
+            if record.levelno >= logging.INFO:
+                for fragment in FACT_FRAGMENTS:
+                    self.assertNotIn(fragment, record.getMessage(), f"{record.name}: the text of a fact is not logged at {record.levelname}")
+
 
 class NearestRankTests(unittest.TestCase):
     def test_nearest_rank_picks_an_observed_value(self) -> None:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Iterable
 from uuid import uuid4
 
 from .candidate_identity import (
@@ -25,6 +25,8 @@ _LOG = logging.getLogger(__name__)
 
 
 _RETRY_STATE = "json_extract(payload, '$.metadata.auto_capture.state')"
+# When the row was last captured (an upsert stamps it); "" keeps a row without it in the keyset order.
+_CREATED_AT = "COALESCE(json_extract(payload, '$.created_at'), '')"
 
 
 class CandidateStatusChanged(ValueError):
@@ -203,6 +205,33 @@ class StorageCandidatesMixin:
                 "AND json_extract(payload, '$.metadata.auto_capture.next_at') <= ? "
                 "ORDER BY json_extract(payload, '$.metadata.auto_capture.next_at'), id LIMIT ?",
                 (due_at, int(limit)),
+            ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    @staticmethod
+    def _capture_queue_clause(templates: Iterable[str]) -> tuple[str, list[Any]]:
+        """Open capture atoms of ``templates`` that no retry waits on, every project."""
+        names = sorted(templates)
+        marks = ", ".join("?" for _ in names)
+        return (
+            f"status = 'candidate' AND json_extract(payload, '$.metadata.template') IN ({marks}) AND {_RETRY_STATE} IS NOT 'retry'",
+            list(names),
+        )
+
+    def count_capture_queue(self, templates: Iterable[str]) -> int:
+        clause, params = self._capture_queue_clause(templates)
+        with self._connect() as conn:
+            return int(conn.execute(f"SELECT count(*) FROM memory_candidates WHERE {clause}", params).fetchone()[0])
+
+    def list_capture_queue(self, templates: Iterable[str], after: tuple[str, str] | None, limit: int) -> list[dict[str, Any]]:
+        """The next ``limit`` open capture atoms in ``(created_at, id)`` order, after the keyset ``after``."""
+        clause, params = self._capture_queue_clause(templates)
+        if after is not None:
+            clause += f" AND ({_CREATED_AT}, id) > (?, ?)"
+            params.extend(after)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload FROM memory_candidates WHERE {clause} ORDER BY {_CREATED_AT}, id LIMIT ?", (*params, int(limit)),
             ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 

@@ -212,6 +212,17 @@ class SQLiteMemoryRepository(StorageSearchMixin, StorageDedupMixin, StorageCandi
         except sqlite3.Error as exc:
             return {"status": "error", "path": str(self.db_path), "error": str(exc)}
 
+    def copy_database(self, target_path: Path) -> None:
+        """A consistent copy of the database at ``target_path`` (SQLite backup API; a reader of the live file)."""
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        source = sqlite3.connect(self.db_path)
+        target = sqlite3.connect(target_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+
     def create_backup(self, label: str = "", retention: int = BACKUP_RETENTION) -> dict[str, Any]:
         stamp = utc_now().replace(":", "").replace("-", "")
         safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", label.strip()).strip("_")[:32]
@@ -219,13 +230,7 @@ class SQLiteMemoryRepository(StorageSearchMixin, StorageDedupMixin, StorageCandi
         backup_dir = self.project_root / "backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
         backup_path = backup_dir / f"architectos-{stamp}{suffix}.db"
-        source = sqlite3.connect(self.db_path)
-        target = sqlite3.connect(backup_path)
-        try:
-            source.backup(target)
-        finally:
-            target.close()
-            source.close()
+        self.copy_database(backup_path)
         manifest = {
             "path": str(backup_path),
             "size": backup_path.stat().st_size,

@@ -78,6 +78,7 @@ module = [
     "architectos.azure_sync_common",
     "architectos.azure_sync_service",
     "architectos.azure_wiki_sync",
+    "architectos.capture_reprocess_service",
     "architectos.chat_service",
     "architectos.chat_session_service",
     "architectos.mcp_config",

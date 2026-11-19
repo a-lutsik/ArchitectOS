@@ -342,7 +342,8 @@ class ChatSessionServiceMixin:
             label_seed = fact_text[:72]
             fact_subject = str(fact.get("subject") or "").strip() or infer_fact_subject(fact_text)
             candidate = {
-                "id": stable_id("candidate", project_id, id_kind, chat_id, str(revision), fact_text[:240]),
+                # The whole statement: two facts of one turn that share a long opening are two candidates.
+                "id": stable_id("candidate", project_id, id_kind, chat_id, str(revision), fact_text),
                 "project_id": project_id,
                 "source_type": source_type,
                 "source_ref": chat_id,
@@ -356,7 +357,7 @@ class ChatSessionServiceMixin:
                     "template": template,
                     "source": origin,
                     "source_type": source_type,
-                    "fact_key": fact_text[:240],
+                    "fact_key": fact_text,
                     "fact_source": fact.get("source") or "session",
                     "kind": fact.get("kind") or "project",
                     "evidence": fact.get("evidence") or fact_text[:240],

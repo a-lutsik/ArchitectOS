@@ -59,7 +59,7 @@ CHAT_FACT_BOILERPLATE_PREFIXES = (
 
 
 def _normalize_fact_ident(value: str) -> str:
-    return " ".join(str(value or "").split()).strip().lower()[:240]
+    return " ".join(str(value or "").split()).strip().lower()
 
 
 def auto_capture_outcome(candidate: dict[str, Any] | None) -> str:
@@ -71,7 +71,8 @@ def candidate_claim_key(candidate: dict[str, Any] | None) -> str:
     """Identity of the claim a fact atom states, whatever subject files it; "" otherwise.
 
     A hash of the whole statement (the text after the atom header, case and
-    whitespace folded), not of ``fact_key``: that is cut at 240 characters.
+    whitespace folded), not of ``fact_key``: rows captured before it held the
+    whole statement have it cut at 240 characters.
     """
     meta = dict((candidate or {}).get("metadata") or {})
     if str(meta.get("template") or "").strip().lower() not in FACT_ATOM_TEMPLATES:

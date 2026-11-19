@@ -1,0 +1,129 @@
+"""One pass of the ``auto`` capture rules over the atoms an earlier ``review`` mode left in the queue.
+
+Every open capture atom (``CHAT_AUTO_ACCEPT_TEMPLATES``, not waiting for a retry) is
+decided once, in ``(created_at, id)`` order, by the same ``_maybe_auto_accept_chat_candidate``
+a live turn runs, under the candidate's own project. A dry run (the default) plays the
+pass on a copy of the database and returns its plan; an apply backs the database up
+first, holds a lease no second run can take, and re-checks the mode before every batch.
+Repository access and the auto-capture path are reached through ``self`` via the MRO
+on :class:`ArchitectOSService`.
+"""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from .candidate_identity import AUTO_CAPTURE_MODE
+
+_LOG = logging.getLogger("architectos.service")
+CAPTURE_REPROCESS_LEASE = "capture_reprocess_lock"
+# Far longer than a batch with judge calls; a run that died without releasing its lease frees it after this.
+CAPTURE_REPROCESS_LEASE_S = 15 * 60
+
+
+class CaptureReprocessMixin:
+    """The one-time reprocessing of the old capture queue (``reprocess_capture_queue``)."""
+
+    def reprocess_capture_queue(self, *, dry_run: bool = True, limit: int | None = None, batch: int = 100) -> dict[str, Any]:
+        """Decide the open capture atoms by the ``auto`` rules; a dry run writes nothing and returns the plan.
+
+        Returns ``status`` (``dry_run``, ``applied``, ``stopped`` when the mode changed or the
+        lease was lost mid-run, ``mode_not_auto``, ``busy``), ``processed``, ``totals`` per
+        outcome, ``items`` in processing order and, for an apply, the ``backup`` taken first.
+        """
+        run_id = uuid4().hex[:12]
+        result: dict[str, Any] = {"status": "", "dry_run": dry_run, "processed": 0, "run_id": run_id, "totals": {}, "items": []}
+        if self.memory_capture_settings()["mode"] != AUTO_CAPTURE_MODE:
+            _LOG.info("capture queue reprocess run=%s refused: memory_capture.mode is not auto", run_id)
+            return {**result, "status": "mode_not_auto"}
+        if not dry_run and not self.repository.acquire_setting_lease(CAPTURE_REPROCESS_LEASE, run_id, CAPTURE_REPROCESS_LEASE_S):
+            _LOG.info("capture queue reprocess run=%s refused: another run holds the lease", run_id)
+            return {**result, "status": "busy"}
+        started = time.monotonic()
+        try:
+            candidates = self.repository.count_capture_queue(self.CHAT_AUTO_ACCEPT_TEMPLATES)
+            _LOG.info("capture queue reprocess run=%s start: dry_run=%s candidates=%d limit=%s batch=%d", run_id, dry_run, candidates, limit, batch)
+            if dry_run:
+                done = self._plan_capture_reprocess(limit, batch)
+            else:
+                # Nothing to decide, nothing to back up: an empty run must not rotate a real backup out.
+                backup = self.repository.create_backup(label=f"capture-reprocess-{run_id}") if candidates else None
+                if backup is not None:
+                    _LOG.info("capture queue reprocess run=%s backup=%s", run_id, backup["path"])
+                done = {
+                    **self._reprocess_capture_rows(limit, batch, finished="applied", lease=run_id),
+                    "backup": {"path": backup["path"]} if backup is not None else None,
+                }
+        finally:
+            if not dry_run:
+                self.repository.release_setting_lease(CAPTURE_REPROCESS_LEASE, run_id)
+        result.update(done)
+        _LOG.info(
+            "capture queue reprocess run=%s result: status=%s processed=%d totals=%s duration=%.2fs",
+            run_id, result["status"], result["processed"], result["totals"], time.monotonic() - started,
+        )
+        return result
+
+    def _plan_capture_reprocess(self, limit: int | None, batch: int) -> dict[str, Any]:
+        """Run the pass on a temporary copy of the database: the plan is what an apply now does, chains included."""
+        from .service import ArchitectOSService  # the composed service; a module import would be a cycle
+
+        with tempfile.TemporaryDirectory(prefix="architectos-capture-reprocess-") as tmp:
+            root = Path(tmp)
+            self.repository.copy_database(root / "data" / "architectos.db")
+            return ArchitectOSService(root)._reprocess_capture_rows(limit, batch, finished="dry_run")
+
+    def _reprocess_capture_rows(self, limit: int | None, batch: int, *, finished: str, lease: str = "") -> dict[str, Any]:
+        """Decide the open capture atoms batch by batch along a ``(created_at, id)`` keyset.
+
+        A row a retry now waits on, or one another path decided, leaves the queue, so
+        the cursor never returns to it. ``lease`` is renewed before every batch.
+        """
+        items: list[dict[str, Any]] = []
+        status = finished
+        after: tuple[str, str] | None = None
+        number = 0
+        while limit is None or len(items) < limit:
+            policy = self.memory_capture_settings()
+            if policy["mode"] != AUTO_CAPTURE_MODE:
+                _LOG.info("capture queue reprocess stopped before batch %d: memory_capture.mode is %s", number + 1, policy["mode"])
+                status = "stopped"
+                break
+            if lease and not self.repository.renew_setting_lease(CAPTURE_REPROCESS_LEASE, lease, CAPTURE_REPROCESS_LEASE_S):
+                _LOG.error("capture queue reprocess run=%s lost its lease before batch %d; stopped", lease, number + 1)
+                status = "stopped"
+                break
+            size = batch if limit is None else min(batch, limit - len(items))
+            rows = self.repository.list_capture_queue(self.CHAT_AUTO_ACCEPT_TEMPLATES, after, size)
+            if not rows:
+                break
+            number += 1
+            _LOG.debug("capture queue reprocess batch=%d rows=%d after=%s", number, len(rows), after)
+            for row in rows:
+                candidate_id = str(row["id"])
+                self._maybe_auto_accept_chat_candidate(row, policy, caller_project_id=str(row.get("project_id") or "") or None)
+                items.append(self._reprocessed_item(candidate_id))
+                _LOG.debug("capture queue reprocess candidate=%s outcome=%s", candidate_id, items[-1]["outcome"])
+            after = (str(rows[-1].get("created_at") or ""), str(rows[-1]["id"]))
+        return {"status": status, "processed": len(items), "totals": dict(Counter(item["outcome"] for item in items)), "items": items}
+
+    def _reprocessed_item(self, candidate_id: str) -> dict[str, Any]:
+        """What the pass did to a row, read back from it: its auto-capture outcome, or ``retry`` while one waits."""
+        row = self.repository.get_memory_candidate(candidate_id) or {}
+        state = dict(dict(row.get("metadata") or {}).get("auto_capture") or {})
+        if row.get("status") == "candidate":
+            outcome = str(state.get("state") or "open")
+        else:
+            outcome = str(state.get("outcome") or "decided_elsewhere")
+        item = {"candidate_id": candidate_id, "outcome": outcome}
+        if state.get("target_id"):
+            item["target_id"] = str(state["target_id"])
+        if row.get("promoted_node_id"):
+            item["node_id"] = str(row["promoted_node_id"])
+        return item
