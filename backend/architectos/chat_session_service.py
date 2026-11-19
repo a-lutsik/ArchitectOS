@@ -31,6 +31,7 @@ from .mcp_server import MCP_BIND_FILENAME, read_mcp_bind_project_id
 from .memory_capture import annotate_fact, auto_threshold, filter_facts_for_policy
 from .memory_dedup import replacement_allowed
 from .models import MemoryNode, owned_by, stable_id, utc_now
+from .storage import sanitize_text
 from .storage_candidates import CandidateStatusChanged
 from .usage import estimate_tokens_from_text
 
@@ -290,7 +291,7 @@ class ChatSessionServiceMixin:
         for text in keyed:
             origin = candidate_origin_key({
                 "source_type": "mcp",
-                "metadata": {"template": "mcp_turn_atom", "fact_key": text},
+                "metadata": {"template": "mcp_turn_atom", "fact_key": sanitize_text(text)[0]},
             })
             existing = self.repository.find_memory_candidate_by_origin(project_id, origin) if origin else None
             if existing and str(existing.get("source_type") or "") == "mcp":
@@ -357,7 +358,8 @@ class ChatSessionServiceMixin:
                     "template": template,
                     "source": origin,
                     "source_type": source_type,
-                    "fact_key": fact_text,
+                    # The whole statement, redacted as the candidate text is (metadata is stored as given).
+                    "fact_key": sanitize_text(fact_text)[0],
                     "fact_source": fact.get("source") or "session",
                     "kind": fact.get("kind") or "project",
                     "evidence": fact.get("evidence") or fact_text[:240],

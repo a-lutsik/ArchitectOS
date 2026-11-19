@@ -1814,6 +1814,18 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(len({row["id"] for row in rows}), 2)
         self.assertEqual(sorted(node.text.rsplit(" ", 2)[-2] for node in live_atoms(self.service, auto)), ["production", "staging"], "both reach the gate")
 
+    def test_the_fact_key_of_a_long_fact_keeps_no_secret_its_text_redacts(self) -> None:
+        # The fact key holds the whole statement, so a secret past its first 240 characters reaches it too.
+        secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+        project = new_project()
+        enqueue_atoms(self.service, [f"{LONG_FACT_STAGING} and its upload key is {secret}"], project=project)
+        row = candidates_of(self.service, project)[0]
+        self.assertNotIn(secret, row["text"], "premise: the candidate text is redacted")
+        self.assertNotIn(secret, row["metadata"]["fact_key"])
+        node = self.service.repository.get_node(str(row["promoted_node_id"]))
+        assert node is not None
+        self.assertNotIn(secret, json.dumps(node.metadata))
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
