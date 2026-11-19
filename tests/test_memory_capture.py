@@ -2037,6 +2037,37 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(len(live_atoms(self.service, project)), 1, "setup: the retry wrote the fact")
         self.assertEqual(self.service.memory_capture_stats(project_id=project)["auto_saved"], 1)
 
+    def test_a_turn_reports_no_atom_waiting_for_a_retry_as_queued(self) -> None:
+        project = new_project()
+        with mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            turn = self.service.capture_memory_turn(DECISION, project_id=project)
+        self.assertTrue(turn["atoms"], "setup: the turn captured an atom")
+        self.assertTrue(all(capture_state(atom).get("state") == "retry" for atom in turn["atoms"]), "setup: its write failed")
+        self.assertEqual((turn["queued"], turn["auto_accepted"]), ([], []))
+
+    def test_a_second_process_never_saves_a_card_over_the_decision_made_after_it_read_the_card(self) -> None:
+        # Review: both processes capture the same turn; the second reads the open card, a person accepts it, the second saves.
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        project = new_project()
+        card = enqueue_atoms(self.service, [RATE_5000], project=project)[0]
+        second = ArchitectOSService(Path(self._tmp.name))
+        real_get = second.repository.get_memory_candidate
+        accepted: list[str] = []
+
+        def read_then_accept(candidate_id: str) -> dict[str, Any] | None:
+            stored = real_get(candidate_id)
+            if candidate_id == card["id"] and not accepted:
+                accepted.append(candidate_id)
+                self.service.promote_memory_candidate(candidate_id, caller_project_id=project)
+            return stored
+
+        with mock.patch.object(second.repository, "get_memory_candidate", side_effect=read_then_accept):
+            enqueue_atoms(second, [RATE_5000], project=project)
+        self.assertEqual(accepted, [card["id"]], "premise: the second process read the card while it was open")
+        stored = self.service.repository.get_memory_candidate(card["id"])
+        assert stored is not None
+        self.assertEqual(stored["status"], "promoted", "the accept is not overwritten by the stale card")
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
