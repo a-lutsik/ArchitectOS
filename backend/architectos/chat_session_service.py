@@ -29,7 +29,7 @@ from .chat_memory import (
 from .ingestion_candidates import DedupTargetChanged
 from .mcp_server import MCP_BIND_FILENAME, read_mcp_bind_project_id
 from .memory_capture import annotate_fact, auto_threshold, filter_facts_for_policy
-from .memory_dedup import replacement_allowed
+from .memory_dedup import replacement_allowed, source_hash
 from .models import MemoryNode, owned_by, stable_id, utc_now
 from .storage import sanitize_text
 from .storage_candidates import CandidateStatusChanged
@@ -41,8 +41,8 @@ AGENT_TURN_RETENTION_DAYS = 30
 AUTO_CAPTURE_RETRY_MINUTES = (1, 5, 15, 60)
 
 
-class UndoOrderConflict(ValueError):
-    """An undo of a replacement that a later replacement already built on (undo that one first)."""
+class UndoConflict(ValueError):
+    """An undo of a replacement that a later change built on: a later replacement (undo that one first) or a change of its node."""
 
 
 def nearest_rank(ordered: list[float], q: float) -> float:
@@ -707,7 +707,7 @@ class ChatSessionServiceMixin:
         - written (or beside): the node is archived;
         - replaced: the SUPERSEDES edge is removed, the replaced node is the live
           fact again and the new one is archived; only the latest replacement of a
-          chain may be undone (``UndoOrderConflict`` names the later candidate);
+          chain may be undone (``UndoConflict`` names the later candidate);
         - folded: the merge is reverted on the stored node (text, hits, type),
           which stays active; refused when the node was edited since.
 
@@ -773,8 +773,12 @@ class ChatSessionServiceMixin:
         if later_id:
             later = self.repository.get_node(later_id)
             later_candidate = str((later.metadata if later else {}).get("candidate_id") or later_id)
-            raise UndoOrderConflict(f"undo the later replacement first: candidate {later_candidate}")
-        replaced = dict(dict(candidate.get("metadata") or {}).get("auto_replaced") or {})
+            raise UndoConflict(f"undo the later replacement first: candidate {later_candidate}")
+        meta = dict(candidate.get("metadata") or {})
+        replaced = dict(meta.get("auto_replaced") or {})
+        if node.status != "active" or source_hash(str(node.label or ""), str(node.text or "")) != meta.get("auto_replaced_hash"):
+            # A fold into it, a person's edit, a merge or an archive since: archiving it would lose that change.
+            raise UndoConflict(f"memory node {node.id} changed since the replacement ({node.status}); it is not undone")
         old = self.repository.get_node(str(replaced.get("old_id") or ""))
         edge = next((item for item in self.repository.list_edges_touching([node.id]) if item.id == replaced.get("edge_id")), None)
         if (

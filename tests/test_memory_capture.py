@@ -1932,6 +1932,47 @@ class CapturePolicyServiceTests(unittest.TestCase):
             self.service.finalize_chat_session(chat["chat"]["id"], force=True, trigger="manual")
         self.assertIn("chat_session_atom", [item["metadata"]["template"] for item in queued_atoms(self.service, project)], "the Ask card is queued")
 
+    def _change_new_node(self, how: str, project: str, new: MemoryNode) -> None:
+        """Change the node a replacement wrote, the way a later writer does."""
+        if how == "fold":
+            self.service.update_settings({"memory_dedup": {"llm_judge": True}})
+            verdict = {"action": "enrich", "confidence": 0.9, "reason": "adds detail", "provider": "test"}
+            with (
+                mock.patch.object(self.service, "_semantic_dedup_scores", return_value={new.id: 0.9}),
+                mock.patch.object(self.service, "_judge_dedup_pair", return_value=verdict),
+            ):
+                _, folded = capture_one(self.service, project, RATE_9000 + " and is enforced by the gateway of each region", "chat-fold")
+            assert capture_state(folded).get("outcome") == "folded", "setup: a later fact folded into the new node"
+        elif how == "edit":
+            node = self.service.repository.get_node(new.id)
+            assert node is not None
+            node.text = f"{node.text} (corrected by a person: the EU tenant only)"
+            self.service.repository.upsert_node(node)
+        elif how == "merge":
+            self.service.update_settings({"memory_dedup": {"mode": "off"}})
+            twin, _ = capture_one(self.service, project, RATE_9000, "chat-twin")
+            self.service.update_settings({"memory_dedup": {"mode": "auto"}})
+            self.service._merge_into_keeper(new.id, twin.id, reason="same statement", actor="compaction")  # noqa: SLF001
+        else:
+            node = self.service.repository.get_node(new.id)
+            assert node is not None
+            node.status = "archived"
+            self.service.repository.upsert_node(node)
+
+    def test_undo_of_a_replacement_whose_new_node_changed_since_is_a_conflict_that_changes_nothing(self) -> None:
+        for how in ("fold", "edit", "merge", "archive"):
+            with self.subTest(changed_by=how):
+                project = new_project()
+                capture_one(self.service, project, RATE_5000, "chat-1")
+                new, replacement = capture_one(self.service, project, RATE_9000, "chat-2")
+                self.assertEqual(capture_state(replacement).get("outcome"), "replaced", "setup")
+                self._change_new_node(how, project, new)
+                before = world(self.service)
+                body, status = call_handler(self.service, "_post_memory_capture_undo", {"candidate_id": replacement["id"]})
+                self.assertEqual(status, HTTPStatus.CONFLICT, body)
+                self.assertIn(new.id, body["error"], "the answer names the node that changed")
+                self.assertEqual(world(self.service), before)
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""

@@ -235,7 +235,12 @@ class IngestionCandidatesMixin:
             )
             if replaced is not None:
                 node, edge_id = self._supersede_in_transaction(node, replaced, decision, candidate_id)
-                candidate["metadata"] = {**dict(candidate.get("metadata") or {}), "auto_replaced": {"old_id": replaced.id, "edge_id": edge_id}}
+                candidate["metadata"] = {
+                    **dict(candidate.get("metadata") or {}),
+                    "auto_replaced": {"old_id": replaced.id, "edge_id": edge_id},
+                    # The new node as written: its undo is refused once anything changed it.
+                    "auto_replaced_hash": source_hash(node.label, node.text),
+                }
             elif decision.near_id:
                 # Stored beside a close node, one the caller does not own or mode=suggest: flag it for review.
                 node, _ = self._apply_dedup_relation(node, decision, {"source": "memory_candidate"}, author)
