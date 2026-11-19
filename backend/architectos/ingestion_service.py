@@ -1174,6 +1174,9 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
         action = str(details.get("action") or "")
         candidate_id = str(details.get("candidate_id") or "")
         candidate = self.repository.get_memory_candidate(candidate_id) if candidate_id else None
+        if candidate_id and candidate is None:
+            # Only an auto capture names its candidate here; with that row purged its undo is gone too.
+            raise ValueError(f"the capture of this decision (candidate {candidate_id}) was purged; it can no longer be undone")
         if candidate is not None and dict(candidate.get("metadata") or {}).get("auto_accepted"):
             # A replacement or fold of the auto capture policy has one undo: its candidate's.
             return self.undo_auto_capture({"candidate_id": candidate_id})

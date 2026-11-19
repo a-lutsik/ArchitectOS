@@ -1991,6 +1991,19 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(self._closed_as(candidate), ("rejected", "undone"))
         self.assertEqual(len(live_atoms(self.service, project)), 2)
 
+    def test_a_replacement_event_whose_capture_was_purged_is_not_undone_on_the_old_path(self) -> None:
+        project, (_, y, _), (cx, cy, _) = self._chain([RATE_5000, RATE_7000, RATE_9000])
+        event_of_y = self._replacement_event(y, cy)
+        for candidate in (cx, cy):
+            age_row(self.service, candidate["id"], 120)
+        self.service.memory_lifecycle.purge_memory_candidates(project, dry_run=False)
+        self.assertIsNone(self.service.repository.get_memory_candidate(cy["id"]), "setup: the capture row is purged")
+        before = world(self.service)
+        body, status = call_handler(self.service, "_post_memory_dedup_undo", {"event_id": event_of_y["id"]})
+        self.assertEqual(status, HTTPStatus.BAD_REQUEST, body)
+        self.assertEqual(world(self.service), before)
+        self.assertEqual(len(live_atoms(self.service, project)), 1, "one head")
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
