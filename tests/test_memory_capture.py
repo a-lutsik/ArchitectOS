@@ -1973,6 +1973,24 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 self.assertIn(new.id, body["error"], "the answer names the node that changed")
                 self.assertEqual(world(self.service), before)
 
+    def test_a_keeper_event_that_cannot_be_written_never_fails_the_turn_or_the_undo(self) -> None:
+        real = self.service.repository.add_keeper_event
+
+        def locked_for_outcomes(event: dict[str, Any]) -> dict[str, Any]:
+            if event.get("status") in {"auto_accepted", "undone"}:
+                raise locked()
+            return real(event)
+
+        project = new_project()
+        with mock.patch.object(self.service.repository, "add_keeper_event", side_effect=locked_for_outcomes):
+            enqueue_atoms(self.service, [RATE_5000, REDIS, CACHE_20], project=project)
+            self.assertEqual(len(live_atoms(self.service, project)), 3, "every fact of the turn is written")
+            candidate = candidates_of(self.service, project, "promoted")[0]
+            body, status = call_handler(self.service, "_post_memory_capture_undo", {"candidate_id": candidate["id"]})
+        self.assertEqual(status, HTTPStatus.OK, body)
+        self.assertEqual(self._closed_as(candidate), ("rejected", "undone"))
+        self.assertEqual(len(live_atoms(self.service, project)), 2)
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""

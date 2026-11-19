@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1424,16 +1425,20 @@ class ChatSessionServiceMixin:
         prepared = self.ingestion_engine.prepare_candidates(project_id, [candidate], 1)
         return self.repository.upsert_memory_candidate(prepared[0]) if prepared else None
 
-    def _record_keeper_event(self, project_id: str, chat_id: str, kind: str, status: str, message: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self.repository.add_keeper_event({
-            "project_id": project_id,
-            "chat_id": chat_id,
-            "kind": kind,
-            "status": status,
-            "message": message,
-            "metadata": dict(metadata or {}),
-            "created_at": utc_now(),
-        })
+    def _record_keeper_event(self, project_id: str, chat_id: str, kind: str, status: str, message: str, metadata: dict[str, Any] | None = None) -> None:
+        """Audit and stats only: a store that cannot take the event never fails the write it follows."""
+        try:
+            self.repository.add_keeper_event({
+                "project_id": project_id,
+                "chat_id": chat_id,
+                "kind": kind,
+                "status": status,
+                "message": message,
+                "metadata": dict(metadata or {}),
+                "created_at": utc_now(),
+            })
+        except sqlite3.Error as exc:
+            _LOG.warning("keeper event %s/%s of project %s (chat %s) not recorded: %s", kind, status, project_id, chat_id, exc)
 
     def _compact_turn_line(self, user_text: str, assistant_text: str) -> str:
         user = " ".join(str(user_text or "").split())[:180]
