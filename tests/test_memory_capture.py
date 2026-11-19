@@ -1793,26 +1793,29 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 self._assert_queue_empty(project)
 
     def test_two_long_facts_of_one_turn_that_share_their_first_240_characters_each_get_a_candidate_of_their_own(self) -> None:
-        # The candidate id and the fact_key are cut at 240 characters: the second fact of one turn overwrote the first.
+        # The candidate id and the origin were cut at 240 characters: the second fact of one turn was stored over the first.
         self.assertEqual(LONG_FACT_STAGING[:240], LONG_FACT_PRODUCTION[:240], "premise: the claims share their first 240 characters")
         review = new_project()
         self.service.update_settings({"memory_capture": {"mode": "review"}})
-        # Review's prepare drops wording this close to a queued card (it would hide the id collision), so it is switched off here.
+        # Each statement in a capture of its own: in one capture review merges similar facts (collapse_similar_facts), and its
+        # prepare drops wording this close to a queued card; both would hide the identity under test.
         with mock.patch.object(self.service.ingestion_engine, "_find_duplicate", return_value=None):
-            enqueue_atoms(self.service, [LONG_FACT_STAGING, LONG_FACT_PRODUCTION], project=review, chat="chat-1")
-            enqueue_atoms(self.service, [LONG_FACT_STAGING], project=review, chat="chat-1")  # the same turn captured again
-        queued = queued_atoms(self.service, review)
-        self.assertEqual(
-            sorted(item["text"].rsplit(" ", 2)[-2] for item in queued), ["production", "staging"],
-            "one card per statement: the second is not stored over the first, a repeat opens no third",
-        )
-        self.assertEqual(len({item["id"] for item in queued}), 2)
+            staging = enqueue_atoms(self.service, [LONG_FACT_STAGING], project=review, chat="chat-1")[0]
+            production = enqueue_atoms(self.service, [LONG_FACT_PRODUCTION], project=review, chat="chat-1")[0]
+            again = enqueue_atoms(self.service, [LONG_FACT_STAGING], project=review, chat="chat-1")[0]
+        self.assertNotEqual(staging["id"], production["id"])
+        self.assertNotEqual(staging["metadata"]["origin_key"], production["metadata"]["origin_key"])
+        self.assertEqual((again["id"], again["metadata"]["origin_key"]), (staging["id"], staging["metadata"]["origin_key"]), "the same statement, the same card")
+        self.assertEqual(sorted(item["text"].rsplit(" ", 2)[-2] for item in queued_atoms(self.service, review)), ["production", "staging"])
         self.service.update_settings({"memory_capture": {"mode": "auto"}})
         auto = new_project()
         enqueue_atoms(self.service, [LONG_FACT_STAGING, LONG_FACT_PRODUCTION], project=auto, chat="chat-1")
-        rows = candidates_of(self.service, auto)
-        self.assertEqual(len({row["id"] for row in rows}), 2)
+        ids = sorted(row["id"] for row in candidates_of(self.service, auto))
+        self.assertEqual(len(ids), 2)
         self.assertEqual(sorted(node.text.rsplit(" ", 2)[-2] for node in live_atoms(self.service, auto)), ["production", "staging"], "both reach the gate")
+        twin = ArchitectOSService(Path(self._tmp.name) / "twin")
+        enqueue_atoms(twin, [LONG_FACT_STAGING, LONG_FACT_PRODUCTION], project=auto, chat="chat-1")
+        self.assertEqual(sorted(row["id"] for row in candidates_of(twin, auto)), ids, "the ids follow from the turn and the statement alone")
 
     def test_the_fact_key_of_a_long_fact_keeps_no_secret_its_text_redacts(self) -> None:
         # The fact key holds the whole statement, so a secret past its first 240 characters reaches it too.
