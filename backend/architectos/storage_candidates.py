@@ -75,7 +75,7 @@ class StorageCandidatesMixin:
         if auto:
             # An auto-capture atom is judged by the dedup gate: only a row that settled the same
             # claim keeps it out, never a decided row of the same origin or subject.
-            holder = self._claim_holder(str(candidate["project_id"]), candidate_claim_key(candidate))
+            holder = self.claim_holder(str(candidate["project_id"]), candidate_claim_key(candidate))
             if holder is not None:
                 return holder
         elif not existing and origin_key:
@@ -168,7 +168,7 @@ class StorageCandidatesMixin:
                 pending = item
         return pending
 
-    def _claim_holder(self, project_id: str, claim: str) -> dict[str, Any] | None:
+    def claim_holder(self, project_id: str, claim: str) -> dict[str, Any] | None:
         """A rejected candidate that keeps ``claim`` out of auto capture, or None.
 
         A person's reject and an undone auto capture hold the claim for good (until
@@ -196,6 +196,16 @@ class StorageCandidatesMixin:
             if not outcome and not meta.get("expired_by_ttl") and not meta.get("duplicate"):
                 return item
         return None
+
+    def candidate_capture_order(self, candidate_ids: Iterable[str]) -> dict[str, tuple[str, int]]:
+        """When each row was captured: ``(created_at, rowid)``, the rowid ordering captures of one second."""
+        ids = [candidate_id for candidate_id in candidate_ids if candidate_id]
+        if not ids:
+            return {}
+        marks = ", ".join("?" for _ in ids)
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT id, {_CREATED_AT} AS created_at, rowid FROM memory_candidates WHERE id IN ({marks})", ids).fetchall()
+        return {str(row["id"]): (str(row["created_at"]), int(row["rowid"])) for row in rows}
 
     def list_auto_capture_retries(self, due_at: str, limit: int) -> list[dict[str, Any]]:
         """Auto-capture atoms waiting for a retry whose ``next_at`` is at or before ``due_at``, earliest first."""

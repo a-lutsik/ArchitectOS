@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable, TypeGuard
 
 from .adapters_base import is_local_memory_stub_text
-from .candidate_identity import AUTO_CAPTURE_MODE, candidate_origin_key
+from .candidate_identity import AUTO_CAPTURE_MODE, candidate_claim_key, candidate_origin_key
 from .chat_memory import (
     collapse_similar_facts,
     evaluate_chat_turn,
@@ -1110,6 +1110,10 @@ class ChatSessionServiceMixin:
         node_type = str(candidate.get("type") or "")
         if node_type not in self.CHAT_AUTO_ACCEPT_TYPES:
             return self._close_auto_capture(candidate, "type", f"type {node_type or 'none'} is not captured automatically")
+        # A retried or queued row is judged after its capture: an undo, a reject or a duplicate closure since then holds its claim.
+        holder = self.repository.claim_holder(str(candidate.get("project_id") or "architectos"), candidate_claim_key(candidate))
+        if holder is not None:
+            return self._close_auto_capture(candidate, "claim_held", f"the claim is held by candidate {holder.get('id')}")
         try:
             return self._write_auto_capture(candidate, caller_project_id)
         except DedupTargetChanged:
@@ -1215,6 +1219,9 @@ class ChatSessionServiceMixin:
                 and int(target_meta.get("session_revision") or 0) == int(meta.get("session_revision") or 0)
             )
             head = not target_meta.get("invalid_at") and not target_meta.get("superseded_by")
+            if decision.action == "update" and head and self._captured_after(target, candidate):
+                # A retried or queued row is older than the value a later turn wrote: that value stays.
+                return self._close_auto_capture(candidate, "stale", "the head states a value captured after this one", target_id)
             if decision.action == "update" and not (head and replacement_allowed(text, str(target.text or ""), same_turn=same_turn)):
                 decision = self._dedup_suggestion(decision)
                 outcome = "beside"
@@ -1235,6 +1242,14 @@ class ChatSessionServiceMixin:
             (written.get("memory") or {}).get("id"), record.get("target_id", ""),
         )
         return written
+
+    def _captured_after(self, node: MemoryNode, candidate: dict[str, Any]) -> bool:
+        """Whether ``node`` states a capture later than ``candidate``'s: the row its own candidate came from, else its write."""
+        candidate_id = str(candidate.get("id") or "")
+        source_id = str(node.metadata.get("candidate_id") or "")
+        order = self.repository.candidate_capture_order([candidate_id, source_id])
+        mine = order.get(candidate_id)
+        return mine is not None and order.get(source_id, (str(node.created_at or ""), 0)) > mine
 
     def _close_auto_capture(
         self, candidate: dict[str, Any], outcome: str, reason: str, target_id: str = "", *, held_by: str = ""

@@ -1826,6 +1826,58 @@ class CapturePolicyServiceTests(unittest.TestCase):
         assert node is not None
         self.assertNotIn(secret, json.dumps(node.metadata))
 
+    # -- review of stage 3 ---------------------------------------------------------------------------------
+    def _fail_then(self, project: str, text: str, template: str = "chat_session_atom", chat: str = "chat-1") -> Any:
+        """Capture ``text`` in a turn whose write fails (a retry row of attempt 1); returns the patched clock context."""
+        clock, patched_clock = self._clocked()
+        with patched_clock, mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            enqueue_atoms(self.service, [text], project=project, template=template, chat=chat)
+        self._assert_waits_for_retry(project, attempts=1)
+        clock.now = CLOCK_START + timedelta(minutes=2)
+        return patched_clock
+
+    def test_a_retry_never_replaces_a_value_a_later_turn_wrote_meanwhile(self) -> None:
+        for template in TURN_TEMPLATES:
+            with self.subTest(template=template):
+                project = new_project()
+                patched_clock = self._fail_then(project, RATE_5000, template)
+                newer, _ = capture_one(self.service, project, RATE_9000, "chat-2", template=template)
+                with patched_clock:
+                    self._retry_due()
+                self.assertEqual([node.id for node in live_atoms(self.service, project)], [newer.id], "the later value stays the head")
+                self.assertEqual(supersedes_edges(self.service), [edge for edge in supersedes_edges(self.service) if newer.id not in edge])
+                old = next(row for row in stored_rows(self.service, project) if row["source_ref"] == "chat-1")
+                self.assertEqual((old["status"], capture_state(old).get("outcome"), capture_state(old).get("target_id")), ("rejected", "stale", newer.id))
+                self.assertNotEqual(capture_state(old).get("state"), "retry")
+
+    def test_a_stale_drop_does_not_keep_a_later_capture_of_its_value_out(self) -> None:
+        project = new_project()
+        patched_clock = self._fail_then(project, RATE_5000)
+        capture_one(self.service, project, RATE_9000, "chat-2")
+        with patched_clock:
+            self._retry_due()
+        self.assertEqual(len(closed_for(self.service, project, "stale")), 1, "setup: the older value was dropped as stale")
+        latest, _ = capture_one(self.service, project, RATE_5000, "chat-3")
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [latest.id], "said again later, the value replaces the head")
+
+    def test_a_retry_never_writes_a_claim_that_was_undone_or_rejected_meanwhile(self) -> None:
+        for decision in ("undone", "rejected"):
+            with self.subTest(claim=decision):
+                project = new_project()
+                patched_clock = self._fail_then(project, RATE_5000)
+                if decision == "undone":
+                    _, candidate = capture_one(self.service, project, RATE_5000, "chat-2")
+                    self._undo(candidate)
+                else:  # a person rejected the same statement in a review card of another chat (a card without a fact key)
+                    self.service.repository.upsert_memory_candidate(self._plain_row(
+                        project, RATE_5000, status="rejected", reject_reason="not true", metadata={"template": "chat_session_atom", "kind": "project"},
+                    ))
+                with patched_clock:
+                    self._retry_due()
+                self.assertEqual(live_atoms(self.service, project), [], "the claim stays out")
+                retried = next(row for row in stored_rows(self.service, project) if row["source_ref"] == "chat-1")
+                self.assertEqual((retried["status"], capture_state(retried).get("outcome")), ("rejected", "claim_held"))
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
