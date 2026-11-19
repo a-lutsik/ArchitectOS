@@ -54,6 +54,7 @@ class IngestionCandidatesMixin:
             source_type=source,
             duplicate=duplicate_filter,
             revision=revision_filter,
+            hide_retry=True,
         )
         candidates = self.repository.list_memory_candidates(
             project_id,
@@ -63,11 +64,12 @@ class IngestionCandidatesMixin:
             source_type=source,
             duplicate=duplicate_filter,
             revision=revision_filter,
+            hide_retry=True,
         )
         # Source options follow the current Show filter (not the selected Source),
         # so the dropdown lists every source that can appear under Needs review / etc.
         sources = self.repository.list_memory_candidate_sources(
-            project_id, status, duplicate=duplicate_filter
+            project_id, status, duplicate=duplicate_filter, hide_retry=True
         )
         if not sources and candidates:
             # Defensive fallback if the column/json aggregate returned nothing.
@@ -642,6 +644,7 @@ class IngestionCandidatesMixin:
             source_type=source_type,
             duplicate=list_duplicate,
             duplicate_kind=duplicate_kind,
+            hide_retry=True,  # a row waiting for its auto-capture retry is the retry loop's, never a batch's
         )
         selected: list[dict[str, Any]] = []
         for candidate in candidates:

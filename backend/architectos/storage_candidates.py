@@ -157,7 +157,8 @@ class StorageCandidatesMixin:
         if not key:
             return None
         pending: dict[str, Any] | None = None
-        for item in self.list_memory_candidates(project_id, status=None, limit=None):
+        # A row waiting for its auto-capture retry holds no origin yet.
+        for item in self.list_memory_candidates(project_id, status=None, limit=None, hide_retry=True):
             if candidate_origin_key(item) != key:
                 continue
             if item.get("status") in {"promoted", "rejected"}:
@@ -245,6 +246,17 @@ class StorageCandidatesMixin:
             ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
+    def release_auto_capture_retries(self) -> int:
+        """Rows waiting for an auto-capture retry lose the mark: they are plain Review cards again."""
+        now = utc_now()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE memory_candidates SET payload = json_set(json_remove(payload, '$.metadata.auto_capture'), '$.updated_at', ?), updated_at = ? "
+                f"WHERE status = 'candidate' AND {_RETRY_STATE} = 'retry'",
+                (now, now),
+            )
+        return cursor.rowcount
+
     def get_memory_candidate(self, candidate_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT payload FROM memory_candidates WHERE id = ?", (candidate_id,)).fetchone()
@@ -264,7 +276,9 @@ class StorageCandidatesMixin:
         duplicate: bool | None = None,
         duplicate_kind: str | None = None,
         revision: bool | None = None,
+        hide_retry: bool = False,
     ) -> tuple[list[str], list[Any]]:
+        """``hide_retry`` leaves out the rows waiting for an auto-capture retry whatever the status (``candidate`` always does)."""
         clauses: list[str] = []
         params: list[Any] = []
         if project_id:
@@ -273,7 +287,7 @@ class StorageCandidatesMixin:
         if status:
             clauses.append("status = ?")
             params.append(status)
-        if status == "candidate":
+        if status == "candidate" or hide_retry:
             # An auto-capture atom waiting for a retry of its write is no Review card.
             clauses.append(f"{_RETRY_STATE} IS NOT 'retry'")
         if source_type:
@@ -326,6 +340,7 @@ class StorageCandidatesMixin:
         duplicate: bool | None = None,
         duplicate_kind: str | None = None,
         revision: bool | None = None,
+        hide_retry: bool = False,
     ) -> list[dict[str, Any]]:
         sql = "SELECT payload FROM memory_candidates"
         clauses, params = self._memory_candidate_filter_clauses(
@@ -335,6 +350,7 @@ class StorageCandidatesMixin:
             duplicate=duplicate,
             duplicate_kind=duplicate_kind,
             revision=revision,
+            hide_retry=hide_retry,
         )
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
@@ -358,6 +374,7 @@ class StorageCandidatesMixin:
         duplicate: bool | None = None,
         duplicate_kind: str | None = None,
         revision: bool | None = None,
+        hide_retry: bool = False,
     ) -> int:
         sql = "SELECT COUNT(*) AS n FROM memory_candidates"
         clauses, params = self._memory_candidate_filter_clauses(
@@ -367,6 +384,7 @@ class StorageCandidatesMixin:
             duplicate=duplicate,
             duplicate_kind=duplicate_kind,
             revision=revision,
+            hide_retry=hide_retry,
         )
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
@@ -380,6 +398,7 @@ class StorageCandidatesMixin:
         status: str | None = None,
         *,
         duplicate: bool | None = None,
+        hide_retry: bool = False,
     ) -> list[dict[str, Any]]:
         # Prefer payload.source_type so the dropdown matches the chips on cards.
         src_expr = (
@@ -390,7 +409,7 @@ class StorageCandidatesMixin:
         )
         sql = f"SELECT {src_expr} AS src, COUNT(*) AS n FROM memory_candidates"
         clauses, params = self._memory_candidate_filter_clauses(
-            project_id, status, duplicate=duplicate
+            project_id, status, duplicate=duplicate, hide_retry=hide_retry
         )
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)

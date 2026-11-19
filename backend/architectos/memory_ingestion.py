@@ -623,7 +623,8 @@ class MemoryIngestionEngine:
         pending: dict[str, dict[str, Any]] = {}
         live_by_origin: dict[str, dict[str, Any]] = {}
         owned_origins: set[str] = set()
-        for item in self.repository.list_memory_candidates(project_id, status=None, limit=None):
+        # A row waiting for its auto-capture retry holds no origin yet.
+        for item in self.repository.list_memory_candidates(project_id, status=None, limit=None, hide_retry=True):
             key = candidate_origin_key(item)
             if not key or auto_capture_outcome(item) in AUTO_CAPTURE_OPEN_OUTCOMES:
                 # An auto-capture closure that settles nothing about the fact never keeps it out.

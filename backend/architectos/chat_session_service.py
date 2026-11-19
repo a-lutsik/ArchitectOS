@@ -1167,6 +1167,8 @@ class ChatSessionServiceMixin:
         """Retry the auto-capture atoms whose ``next_at`` is due (``_chat_session_idle_loop`` runs this)."""
         policy = self.memory_capture_settings()
         if policy.get("mode") != AUTO_CAPTURE_MODE:
+            # Rows another process left waiting when it switched the mode.
+            self.release_auto_capture_retries(str(policy.get("mode")))
             return {"due": 0, "written": 0}
         due = self.repository.list_auto_capture_retries(self._auto_capture_now().strftime("%Y-%m-%dT%H:%M:%SZ"), limit)
         written = 0
@@ -1177,6 +1179,13 @@ class ChatSessionServiceMixin:
         if due:
             _LOG.info("auto capture retry: due=%d written=%d", len(due), written)
         return {"due": len(due), "written": written}
+
+    def release_auto_capture_retries(self, mode: str) -> int:
+        """Outside ``auto`` no retry runs: rows waiting for one become plain Review cards."""
+        released = self.repository.release_auto_capture_retries()
+        if released:
+            _LOG.info("auto capture retry: memory_capture.mode=%s, %d row(s) waiting for a retry released to review", mode, released)
+        return released
 
     def _write_auto_capture(self, candidate: dict[str, Any], caller_project_id: str | None) -> dict[str, Any] | None:
         """Apply the dedup gate verdict for one auto-capture atom.

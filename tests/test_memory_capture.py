@@ -1878,6 +1878,60 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 retried = next(row for row in stored_rows(self.service, project) if row["source_ref"] == "chat-1")
                 self.assertEqual((retried["status"], capture_state(retried).get("outcome")), ("rejected", "claim_held"))
 
+    def test_switching_away_from_auto_turns_a_retry_row_into_a_plain_review_card(self) -> None:
+        for mode in ("review", "off"):
+            with self.subTest(mode=mode):
+                self.service.update_settings({"memory_capture": {"mode": "auto"}})
+                project = new_project()
+                self._fail_then(project, RATE_5000)
+                self.service.update_settings({"memory_capture": {"mode": mode}})
+                row = self._only_row(project)
+                self.assertEqual((row["status"], capture_state(row)), ("candidate", {}), "no retry mark is left")
+                self.assertEqual([item["id"] for item in queued_atoms(self.service, project)], [row["id"]], "a card a person can decide")
+                self.assertEqual(self.service.list_memory_candidates(project)["counts"]["pending"], 1)
+
+    def test_the_retry_sweep_releases_retry_rows_when_the_mode_is_not_auto(self) -> None:
+        # The mode was changed where the switch could not release them (another process wrote the setting).
+        project = new_project()
+        patched_clock = self._fail_then(project, RATE_5000)
+        self.service.repository.set_setting("memory_capture", {**self.service.memory_capture_settings(), "mode": "review"})
+        with patched_clock:
+            self._retry_due()
+        row = self._only_row(project)
+        self.assertEqual((row["status"], capture_state(row)), ("candidate", {}))
+        self.assertEqual(atom_nodes(self.service, project), [], "nothing is written outside auto")
+        self.assertEqual(len(queued_atoms(self.service, project)), 1)
+
+    def test_a_row_waiting_for_a_retry_is_in_no_listing_and_no_batch_decides_it(self) -> None:
+        project = new_project()
+        self.service.repository.upsert_memory_candidate(self._retry_row(project, RATE_5000))
+        self.service.repository.upsert_memory_candidate(self._plain_row(project, REDIS))
+        for status in ("all", "candidate", "pending", "duplicate"):
+            with self.subTest(status=status):
+                listed = self.service.list_memory_candidates(project, status=status, limit=50)
+                self.assertNotIn(f"retry-{project}", [item["id"] for item in listed["candidates"]])
+                self.assertEqual(listed["filtered_total"], len(listed["candidates"]))
+                self.assertEqual(sum(source["count"] for source in listed["sources"]), len(listed["candidates"]))
+        self.assertEqual(self.service.list_memory_candidates(project)["counts"]["pending"], 1)
+        rejected = self.service.batch_update_memory_candidates({"project_id": project, "action": "reject", "status": "all", "all": True})
+        self.assertEqual(rejected["rejected"], 1, "only the plain card")
+        self.service.batch_update_memory_candidates({"project_id": project, "action": "accept", "status": "all", "all": True})
+        waiting = self.service.repository.get_memory_candidate(f"retry-{project}")
+        self.assertEqual((waiting["status"], capture_state(waiting).get("state")), ("candidate", "retry"), "the batch never touched it")
+        self.assertEqual([node for node in atom_nodes(self.service, project) if node.text.endswith(RATE_5000)], [])
+
+    def test_an_mcp_atom_waiting_for_a_retry_does_not_skip_the_ask_card(self) -> None:
+        # In review an Ask fact an MCP turn already holds is skipped; a row waiting for its retry holds nothing.
+        project = new_project()
+        self._fail_then(project, RATE_5000, template="mcp_turn_atom", chat="turn-1")
+        self.service.repository.set_setting("memory_capture", {**self.service.memory_capture_settings(), "mode": "review"})  # not released yet
+        chat = self.service.post_chat_message({"project_id": project, "message": RATE_5000, "provider_id": "local-memory"})
+        fact = {"text": RATE_5000, "type": "Decision", "kind": "project", "confidence": 0.9, "source": "user_statement"}
+        summary = {"has_facts": True, "facts": [fact], "text": f"Session summary: {RATE_5000}", "type": "Decision", "confidence": 0.9}
+        with mock.patch.object(self.service, "_summarize_chat_session", return_value=summary):
+            self.service.finalize_chat_session(chat["chat"]["id"], force=True, trigger="manual")
+        self.assertIn("chat_session_atom", [item["metadata"]["template"] for item in queued_atoms(self.service, project)], "the Ask card is queued")
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
