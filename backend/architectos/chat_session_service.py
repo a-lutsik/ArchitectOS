@@ -1119,7 +1119,8 @@ class ChatSessionServiceMixin:
         # A retried or queued row is judged after its capture: an undo, a reject or a duplicate closure since then holds its claim.
         holder = self.repository.claim_holder(str(candidate.get("project_id") or "architectos"), candidate_claim_key(candidate))
         if holder is not None:
-            return self._close_auto_capture(candidate, "claim_held", f"the claim is held by candidate {holder.get('id')}")
+            self._close_auto_capture(candidate, "claim_held", f"the claim is held by candidate {holder.get('id')}")
+            return None
         try:
             return self._write_auto_capture(candidate, caller_project_id)
         except DedupTargetChanged:
@@ -1245,7 +1246,8 @@ class ChatSessionServiceMixin:
             head = not target_meta.get("invalid_at") and not target_meta.get("superseded_by")
             if decision.action == "update" and head and self._captured_after(target, candidate):
                 # A retried or queued row is older than the value a later turn wrote: that value stays.
-                return self._close_auto_capture(candidate, "stale", "the head states a value captured after this one", target_id)
+                self._close_auto_capture(candidate, "stale", "the head states a value captured after this one", target_id)
+                return None
             if decision.action == "update" and not (head and replacement_allowed(text, str(target.text or ""), same_turn=same_turn)):
                 decision = self._dedup_suggestion(decision)
                 outcome = "beside"
