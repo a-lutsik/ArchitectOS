@@ -2029,6 +2029,14 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 enqueue_atoms(self.service, [RATE_5000], project=project, chat="turn-x")
         self.assertEqual(len(closed_for(self.service, project, "write_failed")), 1, "the fifth failed attempt closes it")
 
+    def test_a_retry_that_writes_counts_as_auto_saved(self) -> None:
+        project = new_project()
+        patched_clock = self._fail_then(project, RATE_5000)
+        with patched_clock:
+            self._retry_due()
+        self.assertEqual(len(live_atoms(self.service, project)), 1, "setup: the retry wrote the fact")
+        self.assertEqual(self.service.memory_capture_stats(project_id=project)["auto_saved"], 1)
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""

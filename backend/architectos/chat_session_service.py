@@ -1180,8 +1180,17 @@ class ChatSessionServiceMixin:
         written = 0
         for candidate in due:
             # The capture's caller is not kept: the candidate's own project is the effective caller.
-            if self._auto_saved(self._maybe_auto_accept_chat_candidate(candidate, policy, caller_project_id=str(candidate.get("project_id") or "") or None)):
+            promoted = self._maybe_auto_accept_chat_candidate(candidate, policy, caller_project_id=str(candidate.get("project_id") or "") or None)
+            if self._auto_saved(promoted):
                 written += 1
+                self._record_keeper_event(
+                    str(candidate.get("project_id") or "architectos"),
+                    str(candidate.get("source_ref") or ""),
+                    "session_keeper",
+                    "auto_accepted",
+                    f"Auto-accepted session fact on retry: {candidate.get('label')}",
+                    {"candidate_id": candidate.get("id"), "node_id": (promoted.get("memory") or {}).get("id"), "trigger": "retry"},
+                )
         if due:
             _LOG.info("auto capture retry: due=%d written=%d", len(due), written)
         return {"due": len(due), "written": written}
