@@ -2665,7 +2665,7 @@ class CaptureQueueReprocessTests(unittest.TestCase):
     def test_every_row_ends_as_a_live_auto_turn_would_have_decided_it(self) -> None:
         live = ArchitectOSService(Path(self._tmp.name) / "live")
         enqueue_atoms(live, [PREFERENCE], project="project_p", kind="user", node_type="Preference", chat="chat-a")
-        for key, project, text, chat, kwargs in QUEUE_PLAN:
+        for _key, project, text, chat, kwargs in QUEUE_PLAN:
             enqueue_atoms(live, [text], project=project, template="mcp_turn_atom", chat=chat, caller=None, **kwargs)
         control = {}
         for key in KEYS:
@@ -2674,7 +2674,7 @@ class CaptureQueueReprocessTests(unittest.TestCase):
             control[key] = capture_state(row).get("outcome")
         self.assertEqual(control, {key: EXPECTED[key][0] for key in KEYS}, "control: the table is what a live turn does")
         applied = self._reprocess(dry_run=False)
-        self.assertEqual({key: outcome for key, (_, outcome, _) in zip(KEYS, plan_view(applied))}, control)
+        self.assertEqual({key: outcome for key, (_, outcome, _) in zip(KEYS, plan_view(applied), strict=True)}, control)
         live_texts = {node.text.rsplit("\n", 1)[-1] for node in live_atoms(self.service)}
         self.assertEqual(live_texts, {node.text.rsplit("\n", 1)[-1] for node in live_atoms(live)} | {
             "The staging database is refreshed from production snapshots every Monday morning",
@@ -2742,7 +2742,7 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         shared_before = node_view(self.service, self.queue.shared_id)
         applied = self._reprocess(dry_run=False)
         self.assertEqual(node_view(self.service, self.queue.shared_id), shared_before, "the global fact of project_p is untouched")
-        by_key = dict(zip(KEYS, applied["items"]))
+        by_key = dict(zip(KEYS, applied["items"], strict=True))
         self.assertEqual((by_key["held"]["outcome"], by_key["held"]["target_id"]), ("held", self.queue.shared_id), "project_q's exact restatement is held")
         self.assertEqual((by_key["beside"]["outcome"], by_key["beside"]["target_id"]), ("beside", self.queue.shared_id))
         own = [node for node in live_atoms(self.service) if node.author_project_id == "project_q"]
@@ -2897,7 +2897,7 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         with patched, mock.patch.object(self.service.repository, "add_node", side_effect=flaky):
             result = self._reprocess(dry_run=False)
         self.assertEqual((result["status"], result["processed"]), ("applied", len(KEYS)))
-        outcomes = dict(zip(KEYS, plan_view(result)))
+        outcomes = dict(zip(KEYS, plan_view(result), strict=True))
         self.assertEqual(outcomes["v2"][1], "retry")
         self.assertEqual(result["totals"].get("retry"), 1)
         rows = self._rows()
