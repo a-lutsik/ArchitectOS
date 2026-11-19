@@ -734,7 +734,8 @@ class ChatSessionServiceMixin:
             owner = str(meta.get("auto_accepted_by") or candidate.get("project_id") or "architectos")
             if node is None or not owned_by(node, owner):
                 raise ValueError(f"memory node of candidate {candidate_id} is not owned by project {owner}")
-            outcome = str(record.get("outcome") or "written")
+            # A row from before the outcome record: dedup_merged means it folded into a node that existed before.
+            outcome = str(record.get("outcome") or ("folded" if meta.get("dedup_merged") else "written"))
             if outcome == "replaced":
                 node = self._undo_auto_replacement(candidate, node, owner)
             elif outcome == "folded":

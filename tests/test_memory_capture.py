@@ -2004,6 +2004,20 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(world(self.service), before)
         self.assertEqual(len(live_atoms(self.service, project)), 1, "one head")
 
+    def test_undo_of_a_legacy_fold_without_its_record_never_archives_the_stored_node(self) -> None:
+        # A row auto-accepted before the outcome record existed: dedup_merged says it folded into a node that was there before.
+        node, candidate, _ = capture_fold(self.service, new_project(), FOLD_A)
+        row = self.service.repository.get_memory_candidate(candidate["id"])
+        assert row is not None
+        for key in ("auto_capture", "auto_fold_event_id", "auto_accepted_by", "capture_mode"):
+            row["metadata"].pop(key, None)
+        self.service.repository.update_memory_candidate(row)
+        before = world(self.service)
+        body, status = call_handler(self.service, "_post_memory_capture_undo", {"candidate_id": candidate["id"]})
+        self.assertEqual(status, HTTPStatus.BAD_REQUEST, body)
+        self.assertEqual(world(self.service), before)
+        self.assertEqual(self.service.repository.get_node(node.id).status, "active")
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""
