@@ -1853,6 +1853,24 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 self.assertEqual((old["status"], capture_state(old).get("outcome"), capture_state(old).get("target_id")), ("rejected", "stale", newer.id))
                 self.assertNotEqual(capture_state(old).get("state"), "retry")
 
+    def test_a_retried_value_of_the_same_turn_is_kept_beside_the_other_one(self) -> None:
+        # Two value facts of one turn are both kept (no replacement within a turn); a retry of one of them is no exception.
+        project = new_project()
+        real_add_node = self.service.repository.add_node
+
+        def fail_for_20(*args: Any, **kwargs: Any) -> Any:
+            if str(kwargs["text"] if "text" in kwargs else args[3]).endswith(CACHE_20):
+                raise locked()
+            return real_add_node(*args, **kwargs)
+
+        clock, patched_clock = self._clocked()
+        with patched_clock:
+            with mock.patch.object(self.service.repository, "add_node", side_effect=fail_for_20):
+                enqueue_atoms(self.service, [CACHE_20, CACHE_40], project=project, chat="chat-s")
+            clock.now = CLOCK_START + timedelta(minutes=2)
+            self._retry_due()
+        self.assertEqual(sorted(node.text.rsplit("\n", 1)[-1] for node in live_atoms(self.service, project)), sorted([CACHE_20, CACHE_40]))
+
     def test_a_stale_drop_does_not_keep_a_later_capture_of_its_value_out(self) -> None:
         project = new_project()
         patched_clock = self._fail_then(project, RATE_5000)

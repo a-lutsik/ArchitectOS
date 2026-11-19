@@ -1244,13 +1244,13 @@ class ChatSessionServiceMixin:
                 and int(target_meta.get("session_revision") or 0) == int(meta.get("session_revision") or 0)
             )
             head = not target_meta.get("invalid_at") and not target_meta.get("superseded_by")
-            if decision.action == "update" and head and self._captured_after(target, candidate):
-                # A retried or queued row is older than the value a later turn wrote: that value stays.
-                self._close_auto_capture(candidate, "stale", "the head states a value captured after this one", target_id)
-                return None
             if decision.action == "update" and not (head and replacement_allowed(text, str(target.text or ""), same_turn=same_turn)):
                 decision = self._dedup_suggestion(decision)
                 outcome = "beside"
+            elif decision.action == "update" and self._captured_after(target, candidate):
+                # A retried or queued row would replace a value a later turn wrote: that value stays.
+                self._close_auto_capture(candidate, "stale", "the head states a value captured after this one", target_id)
+                return None
             else:
                 outcome = "replaced" if decision.action == "update" else "folded"
         elif decision.near_id and (suggested or decision.near_score >= self.memory_dedup.NEAR_DUPLICATE_SIMILARITY):
