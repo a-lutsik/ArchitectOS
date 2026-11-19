@@ -2018,6 +2018,17 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(world(self.service), before)
         self.assertEqual(self.service.repository.get_node(node.id).status, "active")
 
+    def test_a_replay_of_the_same_turn_keeps_counting_the_attempts_of_its_retry(self) -> None:
+        project = new_project()
+        with mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            for _ in range(3):
+                enqueue_atoms(self.service, [RATE_5000], project=project, chat="turn-x")
+        self._assert_waits_for_retry(project, attempts=3)
+        with mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            for _ in range(2):
+                enqueue_atoms(self.service, [RATE_5000], project=project, chat="turn-x")
+        self.assertEqual(len(closed_for(self.service, project, "write_failed")), 1, "the fifth failed attempt closes it")
+
     # -- purge of decided rows ---------------------------------------------------------------------------
     def _auto_row(self, project: str, kind: str) -> dict[str, Any]:
         """A decided capture row of the given kind: dropped as low_confidence or duplicate, written, or undone."""

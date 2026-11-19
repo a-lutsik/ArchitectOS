@@ -126,6 +126,10 @@ class StorageCandidatesMixin:
             # Same queue id as an unmarked original: keep the original so
             # "Reject duplicates" cannot wipe the only copy that should become memory.
             return existing
+        retry = dict(existing_meta.get("auto_capture") or {})
+        if existing and retry.get("state") == "retry":
+            # The turn captured again while its write waits for a retry: the attempts go on counting.
+            candidate["metadata"] = {**dict(candidate.get("metadata") or {}), "auto_capture": retry}
         source_col = str(candidate.get("source_type") or "manual").strip() or "manual"
         candidate["source_type"] = source_col
         values = (candidate["project_id"], source_col, candidate["status"], candidate["updated_at"], json.dumps(candidate, sort_keys=True), candidate["id"])
