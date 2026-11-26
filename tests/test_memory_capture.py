@@ -1924,6 +1924,31 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 self.assertEqual((old["status"], capture_state(old).get("outcome"), capture_state(old).get("target_id")), ("rejected", "stale", newer.id))
                 self.assertNotEqual(capture_state(old).get("state"), "retry")
 
+    def test_a_retry_cycle_stops_when_another_process_leaves_auto_between_two_rows(self) -> None:
+        project = new_project()
+        clock, patched_clock = self._clocked()
+        with patched_clock, mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            enqueue_atoms(self.service, [RATE_5000, REDIS], project=project)
+        self.assertEqual(sorted(capture_state(row).get("state") for row in stored_rows(self.service, project)), ["retry", "retry"], "setup")
+        other = ArchitectOSService(Path(self._tmp.name))  # the process the user switches the mode in
+        real = self.service._maybe_auto_accept_chat_candidate  # noqa: SLF001
+        decided: list[str] = []
+
+        def then_review(candidate: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            try:
+                return real(candidate, *args, **kwargs)
+            finally:
+                decided.append(str(candidate["id"]))
+                other.update_settings({"memory_capture": {"mode": "review"}})  # releases the rows still waiting to Review
+
+        clock.now = CLOCK_START + timedelta(minutes=2)
+        with patched_clock, mock.patch.object(self.service, "_maybe_auto_accept_chat_candidate", side_effect=then_review):
+            self._retry_due()
+        self.assertEqual(len(decided), 1, "the second row is not decided by the auto rules")
+        rest = [row for row in stored_rows(self.service, project) if row["id"] not in decided]
+        self.assertEqual([(row["status"], capture_state(row)) for row in rest], [("candidate", {})], "it is a plain Review card")
+        self.assertEqual([row["id"] for row in queued_atoms(self.service, project)], [rest[0]["id"]])
+
     def test_a_retry_never_replaces_a_head_the_user_repeated_meanwhile(self) -> None:
         project = new_project()
         head, _ = capture_one(self.service, project, RATE_5000, "chat-1")

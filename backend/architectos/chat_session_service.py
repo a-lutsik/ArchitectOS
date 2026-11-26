@@ -1193,7 +1193,12 @@ class ChatSessionServiceMixin:
         )
 
     def retry_auto_capture(self, limit: int = 50) -> dict[str, int]:
-        """Retry the auto-capture atoms whose ``next_at`` is due (``_chat_session_idle_loop`` runs this)."""
+        """Retry the auto-capture atoms whose ``next_at`` is due (``_chat_session_idle_loop`` runs this).
+
+        The mode and each row are read again before the row is retried: a switch out of
+        ``auto`` mid-cycle releases the rows still waiting to Review (here or in the
+        process that switched), and those are never decided by the auto rules.
+        """
         policy = self.memory_capture_settings()
         if policy.get("mode") != AUTO_CAPTURE_MODE:
             # Rows another process left waiting when it switched the mode.
@@ -1201,7 +1206,16 @@ class ChatSessionServiceMixin:
             return {"due": 0, "written": 0}
         due = self.repository.list_auto_capture_retries(self._auto_capture_now().strftime("%Y-%m-%dT%H:%M:%SZ"), limit)
         written = 0
-        for candidate in due:
+        for listed in due:
+            policy = self.memory_capture_settings()
+            if policy.get("mode") != AUTO_CAPTURE_MODE:
+                _LOG.info("auto capture retry stopped: memory_capture.mode is %s", policy.get("mode"))
+                self.release_auto_capture_retries(str(policy.get("mode")))
+                break
+            candidate = self.repository.get_memory_candidate(str(listed.get("id") or ""))
+            if candidate is None or not self._waits_for_retry(candidate):
+                _LOG.info("auto capture retry of candidate %s skipped: released to review or decided since it was listed", listed.get("id"))
+                continue
             # The capture's caller is not kept: the candidate's own project is the effective caller.
             promoted = self._maybe_auto_accept_chat_candidate(candidate, policy, caller_project_id=str(candidate.get("project_id") or "") or None)
             if self._auto_saved(promoted):
