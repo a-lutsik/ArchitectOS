@@ -121,10 +121,13 @@ async function finalizeChatSession(chatId, trigger = "manual") {
 function notifyCaptureOutcome(result) {
   const atoms = Array.isArray(result?.atoms) ? result.atoms : [];
   const saved = atoms.filter(item => item?.status === "promoted" && item?.metadata?.auto_accepted);
-  const queued = atoms.filter(item => item?.status === "candidate");
+  const replaced = saved.filter(item => item?.metadata?.auto_capture?.outcome === "replaced");
+  // An auto atom never waits for review: one still open waits for a retry of its write.
+  const queued = atoms.filter(item => item?.status === "candidate" && item?.metadata?.capture_mode !== "auto");
   if (!saved.length && !queued.length) return;
   const parts = [];
   if (saved.length) parts.push(t("capture.saved").replace("{count}", String(saved.length)));
+  if (replaced.length) parts.push(t("capture.replaced").replace("{count}", String(replaced.length)));
   if (queued.length) parts.push(t("capture.queued").replace("{count}", String(queued.length)));
   const action = saved.length
     ? {
