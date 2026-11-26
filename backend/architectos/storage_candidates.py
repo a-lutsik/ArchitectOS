@@ -212,6 +212,19 @@ class StorageCandidatesMixin:
             rows = conn.execute(f"SELECT id, {_CREATED_AT} AS created_at, rowid FROM memory_candidates WHERE id IN ({marks})", ids).fetchall()
         return {str(row["id"]): (str(row["created_at"]), int(row["rowid"])) for row in rows}
 
+    def restatement_capture_order(self, node_id: str, outcomes: Iterable[str]) -> dict[str, tuple[str, int]]:
+        """When each row of any project whose auto capture closed on ``node_id`` with one of ``outcomes`` was captured."""
+        names = sorted(outcomes)
+        marks = ", ".join("?" for _ in names)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, {_CREATED_AT} AS created_at, rowid FROM memory_candidates "
+                "WHERE json_extract(payload, '$.metadata.auto_capture.target_id') = ? "
+                f"AND json_extract(payload, '$.metadata.auto_capture.outcome') IN ({marks})",
+                [node_id, *names],
+            ).fetchall()
+        return {str(row["id"]): (str(row["created_at"]), int(row["rowid"])) for row in rows}
+
     def list_auto_capture_retries(self, due_at: str, limit: int) -> list[dict[str, Any]]:
         """Auto-capture atoms waiting for a retry whose ``next_at`` is at or before ``due_at``, earliest first."""
         with self._connect() as conn:

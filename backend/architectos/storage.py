@@ -355,6 +355,15 @@ class SQLiteMemoryRepository(StorageSearchMixin, StorageDedupMixin, StorageCandi
             ).fetchall()
         return [self._memory_event_from_row(row) for row in rows]
 
+    def list_memory_events_of_type(self, node_id: str, event_type: str) -> list[dict[str, Any]]:
+        """Every ``event_type`` event of ``node_id``, oldest first (``list_memory_events`` stops at a limit)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, node_id, event_type, actor, timestamp, details FROM memory_node_events WHERE node_id = ? AND event_type = ? ORDER BY timestamp, rowid",
+                (node_id, event_type),
+            ).fetchall()
+        return [self._memory_event_from_row(row) for row in rows]
+
     def get_memory_event(self, event_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(

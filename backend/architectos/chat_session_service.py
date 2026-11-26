@@ -42,6 +42,8 @@ AGENT_TURN_RETENTION_DAYS = 30
 AUTO_CAPTURE_RETRY_MINUTES = (1, 5, 15, 60)
 # Auto-capture outcomes the capture stats count as saved, and the dropped ones per reason shown.
 AUTO_CAPTURE_SAVED_OUTCOMES = ("written", "beside", "folded")
+# Auto-capture closures that restate their target: a later one confirms the target's value.
+AUTO_CAPTURE_RESTATING_OUTCOMES = ("duplicate", "held", "folded")
 AUTO_CAPTURE_SKIP_REASONS = {
     "duplicate": ("duplicate", "held", "claim_held"),
     "conflict": ("conflict",),
@@ -1292,12 +1294,28 @@ class ChatSessionServiceMixin:
         return written
 
     def _captured_after(self, node: MemoryNode, candidate: dict[str, Any]) -> bool:
-        """Whether ``node`` states a capture later than ``candidate``'s: the row its own candidate came from, else its write."""
+        """Whether ``node``'s value was last confirmed after ``candidate`` was captured.
+
+        Its confirmations: the row its own candidate came from (else its write), a row
+        of any project that restated it (closed as its ``duplicate`` or ``held``, or
+        folded into it) and a fold no capture row records (a Review accept, ``memory_add``)
+        at its event's time. Rows count by capture time: a queued row decided today is
+        still the turn it came from.
+        """
         candidate_id = str(candidate.get("id") or "")
         source_id = str(node.metadata.get("candidate_id") or "")
         order = self.repository.candidate_capture_order([candidate_id, source_id])
         mine = order.get(candidate_id)
-        return mine is not None and order.get(source_id, (str(node.created_at or ""), 0)) > mine
+        if mine is None:
+            return False
+        undone = set(node.metadata.get("dedup_undone") or [])
+        folds = [
+            (str(event["timestamp"]), 0)
+            for event in self.repository.list_memory_events_of_type(node.id, "dedup")
+            if event["id"] not in undone and event["details"].get("action") in {"duplicate", "enrich"} and not event["details"].get("candidate_id")
+        ]
+        restated = self.repository.restatement_capture_order(node.id, AUTO_CAPTURE_RESTATING_OUTCOMES)
+        return max([order.get(source_id, (str(node.created_at or ""), 0)), *restated.values(), *folds]) > mine
 
     def _close_auto_capture(
         self, candidate: dict[str, Any], outcome: str, reason: str, target_id: str = "", *, held_by: str = ""

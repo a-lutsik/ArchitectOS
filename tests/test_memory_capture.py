@@ -1905,6 +1905,40 @@ class CapturePolicyServiceTests(unittest.TestCase):
                 self.assertEqual((old["status"], capture_state(old).get("outcome"), capture_state(old).get("target_id")), ("rejected", "stale", newer.id))
                 self.assertNotEqual(capture_state(old).get("state"), "retry")
 
+    def test_a_retry_never_replaces_a_head_the_user_repeated_meanwhile(self) -> None:
+        project = new_project()
+        head, _ = capture_one(self.service, project, RATE_5000, "chat-1")
+        clock, patched_clock = self._clocked()
+        with patched_clock, mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            enqueue_atoms(self.service, [RATE_9000], project=project, chat="chat-2")
+        repeat = enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-3")[0]
+        self.assertEqual((capture_state(repeat).get("outcome"), capture_state(repeat).get("target_id")), ("duplicate", head.id), "setup: «5000» said again")
+        clock.now = CLOCK_START + timedelta(minutes=2)
+        with patched_clock:
+            self._retry_due()
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [head.id], "the value repeated after the failed turn stays the head")
+        old = next(row for row in stored_rows(self.service, project) if row["source_ref"] == "chat-2")
+        self.assertEqual((old["status"], capture_state(old).get("outcome"), capture_state(old).get("target_id")), ("rejected", "stale", head.id))
+
+    def test_a_retry_never_replaces_a_head_an_explicit_add_restated_meanwhile(self) -> None:
+        project = new_project()
+        head, source = capture_one(self.service, project, RATE_5000, "chat-1")
+        clock, patched_clock = self._clocked()
+        with patched_clock, mock.patch.object(self.service.repository, "add_node", side_effect=locked()):
+            failed = enqueue_atoms(self.service, [RATE_9000], project=project, chat="chat-2")[0]
+        # Both turns were a while ago, in this order; the add below is now.
+        for row, minute in ((source, 0), (failed, 1)):
+            stamp_created(self.service, str(row["id"]), minute)
+        restated = self.service.add_memory(
+            {"label": head.label, "text": head.text, "type": head.type, "scope": head.scope, "project_id": project}, caller_project_id=project,
+        )
+        self.assertEqual((restated.get("id"), restated.get("dedup_merged")), (head.id, True), "setup: memory_add folded «5000» into the head")
+        clock.now = CLOCK_START + timedelta(minutes=2)
+        with patched_clock:
+            self._retry_due()
+        self.assertEqual([node.id for node in live_atoms(self.service, project)], [head.id])
+        self.assertEqual(capture_state(self.service.repository.get_memory_candidate(failed["id"]) or {}).get("outcome"), "stale")
+
     def test_a_retried_value_of_the_same_turn_is_kept_beside_the_other_one(self) -> None:
         # Two value facts of one turn are both kept (no replacement within a turn); a retry of one of them is no exception.
         project = new_project()
@@ -2837,6 +2871,39 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         self.assertEqual(queued_atoms(service, project), [])
         self.assertEqual(len(live_atoms(service, project)), len(queued))
 
+    def _accepted_head_and_queued_value(self, name: str) -> tuple[ArchitectOSService, dict[str, Any], dict[str, Any]]:
+        """X «5000» accepted in review on 01.11, then Q «9000» queued on 01.11 after it; the mode is switched to auto."""
+        service = ArchitectOSService(Path(self._tmp.name) / name)
+        service.update_settings({"memory_capture": {"mode": "review"}})
+        with mock.patch.object(service.ingestion_engine, "_find_duplicate", return_value=None):
+            accepted = enqueue_atoms(service, [RATE_5000], project="project_p", template="mcp_turn_atom", chat="chat-x", caller=None)[0]
+            service.promote_memory_candidate(accepted["id"], caller_project_id="project_p")
+            queued = enqueue_atoms(service, [RATE_9000], project="project_p", template="mcp_turn_atom", chat="chat-q", caller=None)[0]
+        stamp_created(service, accepted["id"], 1)
+        stamp_created(service, queued["id"], 5)
+        service.update_settings({"memory_capture": {"mode": "auto"}})
+        return service, accepted, queued
+
+    def _repeat_head(self, service: ArchitectOSService, chat: str) -> dict[str, Any]:
+        """A live auto turn says «5000» again; its row is closed, nothing is written."""
+        saved = enqueue_atoms(service, [RATE_5000], project="project_p", template="mcp_turn_atom", chat=chat)[0]
+        self.assertEqual(saved["status"], "rejected", "setup: the repeat is closed, not written")
+        return saved
+
+    def _assert_queued_value_is_stale(self, service: ArchitectOSService, accepted: dict[str, Any], queued: dict[str, Any]) -> None:
+        head = service.repository.get_memory_candidate(accepted["id"])
+        assert head is not None
+        result = self._reprocess(service, dry_run=False)
+        self.assertEqual(plan_view(result), [(queued["id"], "stale", head["promoted_node_id"])], "the value repeated later stays the head")
+        self.assertEqual([node.text.rsplit("\n", 1)[-1] for node in live_atoms(service, "project_p")], [RATE_5000])
+        self.assertEqual(supersedes_edges(service), [])
+
+    def test_a_queued_value_never_replaces_a_head_the_user_repeated_after_it_was_queued(self) -> None:
+        service, accepted, queued = self._accepted_head_and_queued_value("repeat")
+        repeat = self._repeat_head(service, "chat-26")
+        self.assertEqual(capture_state(repeat).get("outcome"), "duplicate", "setup: the repeat of 26.11 is a duplicate of X")
+        self._assert_queued_value_is_stale(service, accepted, queued)
+
     # -- order, batches, limit -------------------------------------------------------------------------------
     def test_rows_are_decided_in_created_at_then_id_order_batch_by_batch_without_skipping_any(self) -> None:
         service = ArchitectOSService(Path(self._tmp.name) / "order")
@@ -2975,9 +3042,12 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         with patched:
             self._reprocess(dry_run=False)
         texts = [node.text.rsplit("\n", 1)[-1] for node in live_atoms(self.service, "project_p")]
-        self.assertEqual(texts.count(RATE_9000), 1, "the value chain still ends in one head")
+        rate = [text for text in texts if text in {RATE_5000, RATE_7000, RATE_9000}]
+        # The live turn said «5000» after «7000» and «9000» were queued: that value was confirmed last and stays the head.
+        self.assertEqual(rate, [RATE_5000], "the value chain still ends in one head")
         self.assertEqual(texts.count(REDIS), 1, "the fact a live turn wrote first is not written again by the queue")
         rows = self._rows()
+        self.assertEqual([capture_state(rows[key]).get("outcome") for key in ("v2", "v3")], ["stale", "stale"])
         self.assertEqual(capture_state(rows["r1"]).get("outcome"), "duplicate", "the queued copy is closed as a duplicate of the live node")
         self.assertEqual(capture_state(rows["r2"]).get("outcome"), "conflict")
         live_rows = [row for row in stored_rows(self.service, "project_p") if row["source_ref"] in {"live-1", "live-2"}]
