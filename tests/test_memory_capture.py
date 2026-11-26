@@ -31,6 +31,7 @@ from backend.architectos.memory_capture import (
     normalize_capture_settings,
 )
 from backend.architectos.memory_dedup import DedupDecision
+from backend.architectos.memory_ingestion import MemoryIngestionEngine
 from backend.architectos.models import MemoryNode
 from backend.architectos.server import ROUTES, ArchitectOSHandler
 from backend.architectos.service import ArchitectOSService
@@ -2917,6 +2918,40 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         self.assertEqual((first["status"], first["processed"]), ("applied", len(KEYS)), "the first run is not disturbed")
         self.assertEqual(len(order), len(KEYS))
         self.assertEqual(self._reprocess(other, dry_run=False)["status"], "applied", "the lease is gone once the run has ended")
+
+    def test_a_run_whose_lease_expired_during_a_row_stops_before_the_next_row_of_its_batch(self) -> None:
+        other = ArchitectOSService(self.root)
+
+        def lease_taken_over(done: int) -> None:
+            if done == 2:
+                owner = other.repository.all_settings()["capture_reprocess_lock"]["owner"]
+                # The row ran past the lease: it expired and another run took it.
+                self.assertTrue(other.repository.renew_setting_lease("capture_reprocess_lock", owner, -1))
+                self.assertTrue(other.repository.acquire_setting_lease("capture_reprocess_lock", "next-run", 600))
+
+        order, patched = decisions_of(self.service, after=lease_taken_over)
+        with patched:
+            result = self._reprocess(dry_run=False, batch=100)
+        self.assertEqual((result["status"], result["processed"]), ("stopped", 2), "the lease is renewed before every row, not once per batch")
+        self.assertEqual(len(order), 2)
+        left = len(queued_atoms(self.service, "project_p")) + len(queued_atoms(self.service, "project_q"))
+        self.assertEqual(left, len(KEYS) - 2)
+        self.assertTrue(other.repository.renew_setting_lease("capture_reprocess_lock", "next-run", 600), "the other run keeps its lease")
+
+    def test_the_pass_refreshes_duplicate_flags_once_per_project_after_its_rows_not_after_every_write(self) -> None:
+        real = MemoryIngestionEngine.refresh_candidate_duplicate_flags
+        projects: list[str] = []
+
+        def counted(engine: MemoryIngestionEngine, project_id: str) -> int:
+            projects.append(project_id)
+            return real(engine, project_id)
+
+        with mock.patch.object(MemoryIngestionEngine, "refresh_candidate_duplicate_flags", autospec=True, side_effect=counted):
+            self._reprocess()
+            self.assertEqual(projects, [], "a dry run refreshes nothing: its copy of the database is thrown away")
+            applied = self._reprocess(dry_run=False)
+        self.assertEqual(applied["processed"], len(KEYS))
+        self.assertEqual(sorted(projects), ["project_p", "project_q"], "one refresh per project the pass decided rows of")
 
     def test_a_lease_left_by_a_run_that_died_is_taken_over_once_it_has_expired(self) -> None:
         other = ArchitectOSService(self.root)

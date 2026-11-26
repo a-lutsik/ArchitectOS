@@ -1080,6 +1080,7 @@ class ChatSessionServiceMixin:
         settings: dict[str, Any] | None = None,
         *,
         caller_project_id: str | None = None,
+        refresh_duplicates: bool = True,
     ) -> dict[str, Any] | None:
         """Write or drop an extracted fact atom at once when the capture policy is ``auto``.
 
@@ -1090,7 +1091,8 @@ class ChatSessionServiceMixin:
         candidate whose ``metadata.auto_capture`` records ``outcome``, ``reason`` and
         ``target_id``. Returns the promote result when memory was written, else None.
         A written node has metadata.auto_accepted=True so ``undo_auto_capture`` can
-        reverse it.
+        reverse it. ``refresh_duplicates=False`` leaves the duplicate flags of the
+        project's open cards to the caller (a pass refreshes them once at its end).
         """
         policy = settings if settings and "mode" in settings else self.memory_capture_settings()
         if policy.get("mode") != "auto":
@@ -1102,7 +1104,7 @@ class ChatSessionServiceMixin:
             return None
         candidate_id = str(candidate.get("id") or "")
         try:
-            return self._auto_capture_outcome(candidate, policy, caller_project_id)
+            return self._auto_capture_outcome(candidate, policy, caller_project_id, refresh_duplicates=refresh_duplicates)
         except CandidateStatusChanged:
             _LOG.info("auto capture of candidate %s: decided by another path, nothing written", candidate_id)
             return None
@@ -1120,7 +1122,7 @@ class ChatSessionServiceMixin:
             return None
 
     def _auto_capture_outcome(
-        self, candidate: dict[str, Any], policy: dict[str, Any], caller_project_id: str | None
+        self, candidate: dict[str, Any], policy: dict[str, Any], caller_project_id: str | None, *, refresh_duplicates: bool = True
     ) -> dict[str, Any] | None:
         """Drop the atom without a source turn, below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
         meta = dict(candidate.get("metadata") or {})
@@ -1139,11 +1141,11 @@ class ChatSessionServiceMixin:
             self._close_auto_capture(candidate, "claim_held", f"the claim is held by candidate {holder.get('id')}")
             return None
         try:
-            return self._write_auto_capture(candidate, caller_project_id)
+            return self._write_auto_capture(candidate, caller_project_id, refresh_duplicates=refresh_duplicates)
         except DedupTargetChanged:
             # Another writer changed the node the gate judged: judge once more, never fall back to writing beside it.
             _LOG.info("auto capture of candidate %s: target changed, re-running the gate once", candidate.get("id"))
-            return self._write_auto_capture(candidate, caller_project_id)
+            return self._write_auto_capture(candidate, caller_project_id, refresh_duplicates=refresh_duplicates)
 
     @staticmethod
     def _auto_capture_now() -> datetime:
@@ -1220,7 +1222,9 @@ class ChatSessionServiceMixin:
             _LOG.info("auto capture retry: memory_capture.mode=%s, %d row(s) waiting for a retry released to review", mode, released)
         return released
 
-    def _write_auto_capture(self, candidate: dict[str, Any], caller_project_id: str | None) -> dict[str, Any] | None:
+    def _write_auto_capture(
+        self, candidate: dict[str, Any], caller_project_id: str | None, *, refresh_duplicates: bool = True
+    ) -> dict[str, Any] | None:
         """Apply the dedup gate verdict for one auto-capture atom.
 
         Ownership is judged for the caller project or, for an unbound capture, the
@@ -1278,6 +1282,7 @@ class ChatSessionServiceMixin:
             caller_project_id=caller_project_id,
             gate_decision=(decision, None),
             auto_capture=record,
+            refresh_duplicates=refresh_duplicates,
         )
         _LOG.info(
             "auto capture candidate=%s project=%s caller=%s outcome=%s node=%s target=%s",

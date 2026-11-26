@@ -4,7 +4,9 @@ Every open capture atom (``CHAT_AUTO_ACCEPT_TEMPLATES``, not waiting for a retry
 decided once, in ``(created_at, id)`` order, by the same ``_maybe_auto_accept_chat_candidate``
 a live turn runs, under the candidate's own project. A dry run (the default) plays the
 pass on a copy of the database and returns its plan; an apply backs the database up
-first, holds a lease no second run can take, and re-checks the mode before every batch.
+first, holds a lease no second run can take, and re-checks the mode and renews the lease
+before every row. The duplicate flags of open cards are refreshed once per project at the
+end of an apply, not after every write (one refresh reads every node).
 Repository access and the auto-capture path are reached through ``self`` via the MRO
 on :class:`ArchitectOSService`.
 """
@@ -83,22 +85,18 @@ class CaptureReprocessMixin:
         """Decide the open capture atoms batch by batch along a ``(created_at, id)`` keyset.
 
         A row a retry now waits on, or one another path decided, leaves the queue, so
-        the cursor never returns to it. ``lease`` is renewed before every batch.
+        the cursor never returns to it. The mode is re-checked and ``lease`` (an apply)
+        renewed before every row: a row may outlast the rest of the lease, and a run that
+        lost it stops at once. An apply then refreshes the duplicate flags of each project
+        it decided rows of, once.
         """
         items: list[dict[str, Any]] = []
+        projects: set[str] = set()
         status = finished
+        lost_lease = False
         after: tuple[str, str] | None = None
         number = 0
-        while limit is None or len(items) < limit:
-            policy = self.memory_capture_settings()
-            if policy["mode"] != AUTO_CAPTURE_MODE:
-                _LOG.info("capture queue reprocess stopped before batch %d: memory_capture.mode is %s", number + 1, policy["mode"])
-                status = "stopped"
-                break
-            if lease and not self.repository.renew_setting_lease(CAPTURE_REPROCESS_LEASE, lease, CAPTURE_REPROCESS_LEASE_S):
-                _LOG.error("capture queue reprocess run=%s lost its lease before batch %d; stopped", lease, number + 1)
-                status = "stopped"
-                break
+        while status == finished and (limit is None or len(items) < limit):
             size = batch if limit is None else min(batch, limit - len(items))
             rows = self.repository.list_capture_queue(self.CHAT_AUTO_ACCEPT_TEMPLATES, after, size)
             if not rows:
@@ -106,12 +104,36 @@ class CaptureReprocessMixin:
             number += 1
             _LOG.debug("capture queue reprocess batch=%d rows=%d after=%s", number, len(rows), after)
             for row in rows:
+                policy = self.memory_capture_settings()
+                if policy["mode"] != AUTO_CAPTURE_MODE:
+                    _LOG.info("capture queue reprocess stopped after %d row(s): memory_capture.mode is %s", len(items), policy["mode"])
+                    status = "stopped"
+                    break
+                if lease and not self.repository.renew_setting_lease(CAPTURE_REPROCESS_LEASE, lease, CAPTURE_REPROCESS_LEASE_S):
+                    _LOG.error("capture queue reprocess run=%s lost its lease after %d row(s); stopped", lease, len(items))
+                    status = "stopped"
+                    lost_lease = True
+                    break
                 candidate_id = str(row["id"])
-                self._maybe_auto_accept_chat_candidate(row, policy, caller_project_id=str(row.get("project_id") or "") or None)
+                project_id = str(row.get("project_id") or "")
+                self._maybe_auto_accept_chat_candidate(row, policy, caller_project_id=project_id or None, refresh_duplicates=False)
+                projects.add(project_id or "architectos")
                 items.append(self._reprocessed_item(candidate_id))
                 _LOG.debug("capture queue reprocess candidate=%s outcome=%s", candidate_id, items[-1]["outcome"])
             after = (str(rows[-1].get("created_at") or ""), str(rows[-1]["id"]))
+        if lease and not lost_lease:
+            self._refresh_reprocessed_projects(sorted(projects), lease)
         return {"status": status, "processed": len(items), "totals": dict(Counter(item["outcome"] for item in items)), "items": items}
+
+    def _refresh_reprocessed_projects(self, projects: list[str], lease: str) -> None:
+        """Recompute the duplicate flags of the open cards of ``projects`` (one full node read each), still under ``lease``."""
+        for project_id in projects:
+            if not self.repository.renew_setting_lease(CAPTURE_REPROCESS_LEASE, lease, CAPTURE_REPROCESS_LEASE_S):
+                _LOG.error("capture queue reprocess run=%s lost its lease before refreshing the duplicate flags of project %s", lease, project_id)
+                return
+            self._schedule_candidate_duplicate_refresh(project_id=project_id)
+        if projects:
+            _LOG.info("capture queue reprocess run=%s refreshed the duplicate flags of %d project(s)", lease, len(projects))
 
     def _reprocessed_item(self, candidate_id: str) -> dict[str, Any]:
         """What the pass did to a row, read back from it: its auto-capture outcome, or ``retry`` while one waits."""
