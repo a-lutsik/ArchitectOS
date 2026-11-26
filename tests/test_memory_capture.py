@@ -2842,6 +2842,17 @@ class CaptureQueueReprocessTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(open_atoms, len(KEYS), "the backup holds the queue as it was before the pass")
 
+    def test_an_apply_that_decides_nothing_takes_no_backup(self) -> None:
+        # A backup nobody needs would rotate an older one out.
+        nothing = self._reprocess(dry_run=False, limit=0)
+        self.assertEqual((nothing["status"], nothing["processed"], nothing["backup"]), ("applied", 0, None))
+        self.assertEqual(backup_files(self.root), [])
+        self._reprocess(dry_run=False)
+        self.assertEqual(len(backup_files(self.root)), 1)
+        emptied = self._reprocess(dry_run=False)
+        self.assertEqual((emptied["processed"], emptied["backup"]), (0, None))
+        self.assertEqual(len(backup_files(self.root)), 1, "an empty queue takes none either")
+
     def test_rows_that_are_not_open_capture_atoms_are_left_exactly_as_they_were(self) -> None:
         self.assertEqual(
             sorted(row["status"] for row in self.queue.untouched.values()), ["candidate"] * 3 + ["promoted", "rejected"],

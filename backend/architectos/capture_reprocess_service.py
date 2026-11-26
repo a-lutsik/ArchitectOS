@@ -54,8 +54,9 @@ class CaptureReprocessMixin:
             if dry_run:
                 done = self._plan_capture_reprocess(limit, batch)
             else:
-                # Nothing to decide, nothing to back up: an empty run must not rotate a real backup out.
-                backup = self.repository.create_backup(label=f"capture-reprocess-{run_id}") if candidates else None
+                # Nothing to decide, nothing to back up: such a run must not rotate a real backup out.
+                decides = candidates > 0 and (limit is None or limit > 0)
+                backup = self.repository.create_backup(label=f"capture-reprocess-{run_id}") if decides else None
                 if backup is not None:
                     _LOG.info("capture queue reprocess run=%s backup=%s", run_id, backup["path"])
                 done = {
