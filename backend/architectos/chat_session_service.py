@@ -40,6 +40,14 @@ _LOG = logging.getLogger("architectos.service")
 AGENT_TURN_RETENTION_DAYS = 30
 # Pause before the next attempt after the 1st..4th failed auto-capture write; the 5th failure drops the atom.
 AUTO_CAPTURE_RETRY_MINUTES = (1, 5, 15, 60)
+# Auto-capture outcomes the capture stats count as saved, and the dropped ones per reason shown.
+AUTO_CAPTURE_SAVED_OUTCOMES = ("written", "beside", "folded")
+AUTO_CAPTURE_SKIP_REASONS = {
+    "duplicate": ("duplicate", "held", "claim_held"),
+    "conflict": ("conflict",),
+    "low_confidence": ("low_confidence",),
+    "other": ("type", "missing_source_ref", "stale", "write_failed"),
+}
 
 
 class UndoConflict(ValueError):
@@ -832,6 +840,7 @@ class ChatSessionServiceMixin:
         responses = [turn for turn in turns if turn["turn"] != "prompt"]
         # Only a pack with hits can be injected; an empty one keeps the hook silent.
         packed = [turn["pack_tokens"] for turn in prompts if turn["hits"]]
+        outcomes = self.repository.count_auto_capture_outcomes_since(since, project_id)
         return {
             "days": int(days),
             "auto_saved": int(counts.get("auto_accepted", 0)),
@@ -840,6 +849,14 @@ class ChatSessionServiceMixin:
             "skipped": int(counts.get("skipped", 0)),
             "llm_calls": int(counts.get("llm_ok", 0)),
             "llm_fallbacks": int(counts.get("llm_fallback", 0)),
+            # What auto capture did with each atom, read from the candidate rows (retrying: waiting now).
+            "auto_capture": {
+                "saved": sum(outcomes.get(outcome, 0) for outcome in AUTO_CAPTURE_SAVED_OUTCOMES),
+                "replaced": outcomes.get("replaced", 0),
+                "skipped": {reason: sum(outcomes.get(outcome, 0) for outcome in group) for reason, group in AUTO_CAPTURE_SKIP_REASONS.items()},
+                "undone": outcomes.get("undone", 0),
+                "retrying": outcomes.get("retry", 0),
+            },
             # Prompt turns pay for retrieval before the answer; response turns
             # (Stop / afterAgentResponse) only capture, so their latency is apart.
             "agent_turns": {

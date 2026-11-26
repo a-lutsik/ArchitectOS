@@ -250,6 +250,23 @@ class StorageCandidatesMixin:
             ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
+    def count_auto_capture_outcomes_since(self, since: str, project_id: str | None = None) -> dict[str, int]:
+        """Rows per ``metadata.auto_capture.outcome`` decided since ``since`` (ISO), and ``retry``: rows waiting for a retry now."""
+        outcome = "json_extract(payload, '$.metadata.auto_capture.outcome')"
+        decided_at = "COALESCE(json_extract(payload, '$.rejected_at'), json_extract(payload, '$.promoted_at'))"
+        # updated_at is never before the decision, so it cheaply narrows the rows whose payload is read.
+        sql = (
+            f"SELECT COALESCE({outcome}, {_RETRY_STATE}) AS outcome, count(*) AS n FROM memory_candidates"
+            f" WHERE ((status = 'candidate' AND {_RETRY_STATE} = 'retry') OR (updated_at >= ? AND {outcome} IS NOT NULL AND {decided_at} >= ?))"
+        )
+        params: list[Any] = [since, since]
+        if project_id:
+            sql += " AND project_id = ?"
+            params.append(project_id)
+        with self._connect() as conn:
+            rows = conn.execute(sql + " GROUP BY 1", params).fetchall()
+        return {str(row["outcome"]): int(row["n"]) for row in rows}
+
     def release_auto_capture_retries(self) -> int:
         """Rows waiting for an auto-capture retry lose the mark: they are plain Review cards again."""
         now = utc_now()

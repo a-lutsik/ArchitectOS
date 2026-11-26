@@ -474,6 +474,57 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertGreaterEqual(stats["queued"], 1)
         self.assertEqual(stats["days"], 7)
 
+    def _seed_outcome(self, project: str, outcome: str, *, status: str = "rejected", days: int = 0) -> None:
+        """A decided capture row with ``outcome``, decided ``days`` ago (for the outcomes a turn rarely reaches)."""
+        decided_key = "rejected_at" if status == "rejected" else "promoted_at"
+        self.service.repository.update_memory_candidate({
+            "id": f"seed-{project}-{outcome}-{days}", "project_id": project, "source_type": "mcp", "source_ref": "chat-s",
+            "status": status, "label": f"seeded {outcome}", "text": f"seeded {outcome} fact", "type": "Decision",
+            decided_key: clock_stamp(datetime.now(timezone.utc) - timedelta(days=days)),
+            "metadata": {"template": "mcp_turn_atom", "auto_capture": {"outcome": outcome, "reason": "seeded"}},
+        })
+
+    def test_stats_count_auto_capture_outcomes_of_the_window_by_reason(self) -> None:
+        project, other = new_project(), new_project()
+        capture_one(self.service, project, REDIS, "chat-1")
+        capture_one(self.service, project, RATE_5000, "chat-2")
+        capture_one(self.service, project, RATE_7000, "chat-3")
+        enqueue_atoms(self.service, [RATE_9000], project=project, chat="chat-3")
+        _, undone = capture_one(self.service, project, CACHE_20, "chat-4")
+        self._undo(undone)
+        enqueue_atoms(self.service, [REDIS], project=project, chat="chat-5")
+        enqueue_atoms(self.service, [REDIS_NOT], project=project, chat="chat-6")
+        enqueue_atoms(self.service, [PREFERENCE], project=project, chat="chat-7", confidence=0.5)
+        enqueue_atoms(self.service, [LONG_FACT_STAGING], project=project, chat="chat-8", node_type="Meeting")
+        capture_fold(self.service, project, FOLD_A, ("chat-9", "chat-10"))
+        for outcome in ("held", "claim_held", "missing_source_ref", "stale", "write_failed"):
+            self._seed_outcome(project, outcome)
+        self._seed_outcome(project, "written", status="promoted", days=8)
+        self._seed_outcome(project, "conflict", days=8)
+        self.service.repository.upsert_memory_candidate(self._retry_row(project, LONG_FACT_PRODUCTION))
+        self._seed_outcome(other, "written", status="promoted")
+        self.service.repository.upsert_memory_candidate(self._retry_row(other, RATE_5000))
+        outcomes = Counter(capture_state(row).get("outcome") or capture_state(row).get("state") for row in stored_rows(self.service, project))
+        self.assertEqual(
+            {name: outcomes[name] for name in ("written", "replaced", "beside", "folded", "duplicate", "conflict", "low_confidence", "type", "undone", "retry")},
+            {"written": 4, "replaced": 1, "beside": 1, "folded": 1, "duplicate": 1, "conflict": 2, "low_confidence": 1, "type": 1, "undone": 1, "retry": 1},
+            "setup: the turns reach these outcomes (one written and one conflict row lie outside the window)",
+        )
+
+        stats = self.service.memory_capture_stats(days=7, project_id=project)
+
+        self.assertEqual(stats["auto_capture"], {
+            # written REDIS, RATE_5000 and FOLD_A[0]; beside RATE_9000; folded FOLD_A[1]. The undone CACHE_20 counts as undone only.
+            "saved": 5,
+            "replaced": 1,
+            "skipped": {"duplicate": 3, "conflict": 1, "low_confidence": 1, "other": 4},
+            "undone": 1,
+            "retrying": 1,
+        })
+        everywhere = self.service.memory_capture_stats(days=7)["auto_capture"]
+        self.assertEqual((everywhere["saved"], everywhere["retrying"]), (6, 2), "without a project every project counts")
+        self.assertEqual(self.service.memory_capture_stats(days=10, project_id=project)["auto_capture"]["saved"], 6, "a wider window takes the older row in")
+
     def test_turn_reports_timing_and_pack_tokens(self) -> None:
         turn = self.service.capture_memory_turn(DECISION, project_id="architectos")
         timing = turn["timing"]

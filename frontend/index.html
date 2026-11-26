@@ -2457,8 +2457,10 @@
                       <span class="setting-toggle-title" data-i18n="settings.captureMode.auto">Automatically — like
                         Claude</span>
                       <span class="setting-toggle-desc" data-i18n="settings.captureMode.auto.desc">Facts are written to
-                        memory right away and can be undone. Conflicts, changed values and low-confidence facts still
-                        wait in the Review Queue.</span>
+                        memory right away; nothing waits in the Review Queue. Repeats are skipped. A changed value
+                        replaces your earlier fact, and you can undo it; a rephrased fact with a changed value is kept
+                        beside it, flagged as a possible duplicate. Contradictions and facts below the confidence
+                        threshold are not saved.</span>
                     </span>
                   </label>
                   <label class="capture-mode-option">
@@ -2496,8 +2498,8 @@
                     <span class="settings-field-label" data-i18n="settings.captureMinConfidence">Auto-save
                       confidence</span>
                     <input id="capture-min-confidence" type="number" min="0" max="1" step="0.05" value="0.7">
-                    <small class="field-hint" data-i18n="settings.captureMinConfidence.desc">In automatic mode, facts
-                      below this confidence go to the Review Queue instead of memory.</small>
+                    <small class="field-hint" data-i18n="settings.captureMinConfidence.desc">In automatic mode, a fact
+                      below this confidence is not saved.</small>
                   </label>
                   <label class="settings-field">
                     <span class="settings-field-label" data-i18n="settings.captureExtractor">Extractor</span>
@@ -2521,14 +2523,6 @@
                     <small class="field-hint" data-i18n="settings.captureIndexBudget.desc">How many stable facts (pinned,
                       constraints, requirements, decisions) the start layer may hold before Memory warns and suggests
                       compaction. A session start shows only the best 6–12 of them.</small>
-                  </label>
-                  <label class="settings-field">
-                    <span class="settings-field-label" data-i18n="settings.captureProjectConfidence">Project decisions
-                      auto-save at</span>
-                    <input id="capture-project-min-confidence" type="number" min="0" max="1" step="0.05" value="0.85">
-                    <small class="field-hint" data-i18n="settings.captureProjectConfidence.desc">Shared project facts
-                      (decisions, constraints) need this much confidence to skip review; corrections, preferences and
-                      references use the threshold on the left.</small>
                   </label>
                   <label class="settings-field">
                     <span class="settings-field-label" data-i18n="settings.chatCandidateTtl">Chat candidate TTL</span>
