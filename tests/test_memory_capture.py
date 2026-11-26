@@ -2893,6 +2893,34 @@ class CaptureQueueReprocessTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(events), written[project], "one auto_accepted keeper event per written row, marked as the pass's")
 
+    def test_the_pass_brings_an_outdated_dedup_index_up_to_date_before_it_plans_or_applies(self) -> None:
+        with self.service.repository._connect() as conn:  # noqa: SLF001 - rows the background pass has not reached yet
+            conn.execute("UPDATE memory_dedup_index SET version = version - 1")
+        outdated = self.service.repository.dedup_index_status()["remaining"]
+        self.assertGreater(outdated, 0, "setup")
+        # More outdated rows than a gate decision recomputes on the fly.
+        with mock.patch("backend.architectos.storage_dedup.MAX_STALE_RECOMPUTE", 0):
+            plan = self._reprocess()
+            self.assertEqual(self.service.repository.dedup_index_status()["remaining"], outdated, "a dry run brings only its copy up to date")
+            applied = self._reprocess(dry_run=False)
+        self.assertEqual([(item["candidate_id"], item["outcome"]) for item in plan["items"]], self._expected_outcomes())
+        self.assertEqual(plan_view(applied), plan_view(plan))
+        self.assertEqual(self.service.repository.dedup_index_status()["remaining"], 0)
+        for result in (plan, applied):
+            self.assertEqual(result["dedup_index"]["remaining"], 0)
+            self.assertGreater(result["dedup_index"]["recomputed"], 0, "the response says how many rows were brought up to date")
+
+    def test_a_dedup_index_left_outdated_by_a_lock_stops_the_run_before_any_row(self) -> None:
+        locked_out = {"recomputed": 0, "stamped": 0, "added": 0, "locked": 1, "remaining": 3, "indexed": 10}
+        with mock.patch.object(ArchitectOSService, "rebuild_memory_dedup_index", autospec=True, return_value=locked_out):
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run):
+                    result = self._reprocess(dry_run=dry_run)
+                    self.assertEqual((result["status"], result["processed"], result["dedup_index"]["remaining"]), ("stopped", 0, 3))
+        self.assertEqual(len(queued_atoms(self.service, "project_p")) + len(queued_atoms(self.service, "project_q")), len(KEYS))
+        self.assertEqual(backup_files(self.root), [])
+        self.assertEqual(self._reprocess(dry_run=False)["status"], "applied", "no lease was left behind")
+
     def test_rows_that_are_not_open_capture_atoms_are_left_exactly_as_they_were(self) -> None:
         self.assertEqual(
             sorted(row["status"] for row in self.queue.untouched.values()), ["candidate"] * 3 + ["promoted", "rejected"],

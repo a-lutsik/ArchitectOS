@@ -36,23 +36,30 @@ class CaptureReprocessMixin:
         """Decide the open capture atoms by the ``auto`` rules; a dry run writes nothing and returns the plan.
 
         Returns ``status`` (``dry_run``, ``applied``, ``stopped`` when the mode changed or the
-        lease was lost mid-run, ``mode_not_auto``, ``busy``), ``processed``, ``totals`` per
-        outcome, ``items`` in processing order and, for an apply, the ``backup`` taken first.
+        lease was lost mid-run or the dedup index could not be brought up to date,
+        ``mode_not_auto``, ``busy``), ``processed``, ``totals`` per outcome, ``items`` in
+        processing order, ``dedup_index`` (the rows brought to the current version first)
+        and, for an apply, the ``backup`` taken first.
         """
         run_id = uuid4().hex[:12]
         result: dict[str, Any] = {"status": "", "dry_run": dry_run, "processed": 0, "run_id": run_id, "totals": {}, "items": []}
         if self.memory_capture_settings()["mode"] != AUTO_CAPTURE_MODE:
             _LOG.info("capture queue reprocess run=%s refused: memory_capture.mode is not auto", run_id)
             return {**result, "status": "mode_not_auto"}
-        if not dry_run and not self.repository.acquire_setting_lease(CAPTURE_REPROCESS_LEASE, run_id, CAPTURE_REPROCESS_LEASE_S):
-            _LOG.info("capture queue reprocess run=%s refused: another run holds the lease", run_id)
-            return {**result, "status": "busy"}
+        if not dry_run:
+            # Before the lease: bringing a large index up to date may outlast it, and a second run only finds it done.
+            index = self._current_dedup_index(run_id)
+            if index["remaining"]:
+                return {**result, "status": "stopped", "dedup_index": index}
+            if not self.repository.acquire_setting_lease(CAPTURE_REPROCESS_LEASE, run_id, CAPTURE_REPROCESS_LEASE_S):
+                _LOG.info("capture queue reprocess run=%s refused: another run holds the lease", run_id)
+                return {**result, "status": "busy", "dedup_index": index}
         started = time.monotonic()
         try:
             candidates = self.repository.count_capture_queue(self.CHAT_AUTO_ACCEPT_TEMPLATES)
             _LOG.info("capture queue reprocess run=%s start: dry_run=%s candidates=%d limit=%s batch=%d", run_id, dry_run, candidates, limit, batch)
             if dry_run:
-                done = self._plan_capture_reprocess(limit, batch)
+                done = self._plan_capture_reprocess(limit, batch, run_id)
             else:
                 # Nothing to decide, nothing to back up: such a run must not rotate a real backup out.
                 decides = candidates > 0 and (limit is None or limit > 0)
@@ -62,6 +69,7 @@ class CaptureReprocessMixin:
                 done = {
                     **self._reprocess_capture_rows(limit, batch, finished="applied", lease=run_id),
                     "backup": {"path": backup["path"]} if backup is not None else None,
+                    "dedup_index": index,
                 }
         finally:
             if not dry_run:
@@ -73,14 +81,37 @@ class CaptureReprocessMixin:
         )
         return result
 
-    def _plan_capture_reprocess(self, limit: int | None, batch: int) -> dict[str, Any]:
+    def _plan_capture_reprocess(self, limit: int | None, batch: int, run_id: str) -> dict[str, Any]:
         """Run the pass on a temporary copy of the database: the plan is what an apply now does, chains included."""
         from .service import ArchitectOSService  # the composed service; a module import would be a cycle
 
         with tempfile.TemporaryDirectory(prefix="architectos-capture-reprocess-") as tmp:
             root = Path(tmp)
             self.repository.copy_database(root / "data" / "architectos.db")
-            return ArchitectOSService(root)._reprocess_capture_rows(limit, batch, finished="dry_run")
+            planner = ArchitectOSService(root)
+            index = planner._current_dedup_index(run_id)
+            if index["remaining"]:
+                return {"status": "stopped", "dedup_index": index}
+            return {**planner._reprocess_capture_rows(limit, batch, finished="dry_run"), "dedup_index": index}
+
+    def _current_dedup_index(self, run_id: str) -> dict[str, int]:
+        """Bring the dedup index to the current version before any row is decided.
+
+        The gate recomputes only ``MAX_STALE_RECOMPUTE`` outdated rows on the fly and the
+        CLI runs no background refresh, so a plan made on an outdated index is not what
+        an apply then does. ``remaining`` above 0 means the index stayed outdated
+        (``database is locked``): the run does not decide anything.
+        """
+        rebuilt = self.rebuild_memory_dedup_index()
+        index = {key: int(rebuilt[key]) for key in ("recomputed", "stamped", "added", "remaining")}
+        if index["remaining"]:
+            _LOG.warning("capture queue reprocess run=%s stopped: %d dedup index row(s) still outdated", run_id, index["remaining"])
+        else:
+            _LOG.info(
+                "capture queue reprocess run=%s dedup index current: recomputed=%d stamped=%d added=%d",
+                run_id, index["recomputed"], index["stamped"], index["added"],
+            )
+        return index
 
     def _reprocess_capture_rows(self, limit: int | None, batch: int, *, finished: str, lease: str = "") -> dict[str, Any]:
         """Decide the open capture atoms batch by batch along a ``(created_at, id)`` keyset.
