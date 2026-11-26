@@ -2853,6 +2853,21 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         self.assertEqual((emptied["processed"], emptied["backup"]), (0, None))
         self.assertEqual(len(backup_files(self.root)), 1, "an empty queue takes none either")
 
+    def test_the_rows_the_pass_writes_count_as_auto_saved_like_a_live_turn(self) -> None:
+        projects = ("project_p", "project_q")
+        before = {project: self.service.memory_capture_stats(project_id=project)["auto_saved"] for project in projects}
+        self._reprocess(dry_run=False)
+        written = Counter(project for key, project, *_ in QUEUE_PLAN if EXPECTED[key][0] in {"written", "replaced", "beside", "folded"})
+        for project in projects:
+            with self.subTest(project=project):
+                stats = self.service.memory_capture_stats(project_id=project)
+                self.assertEqual(stats["auto_saved"] - before[project], written[project])
+                events = [
+                    event for event in self.service.repository.list_keeper_events(project_id=project, limit=200)
+                    if event.get("status") == "auto_accepted" and (event.get("metadata") or {}).get("trigger") == "queue_reprocess"
+                ]
+                self.assertEqual(len(events), written[project], "one auto_accepted keeper event per written row, marked as the pass's")
+
     def test_rows_that_are_not_open_capture_atoms_are_left_exactly_as_they_were(self) -> None:
         self.assertEqual(
             sorted(row["status"] for row in self.queue.untouched.values()), ["candidate"] * 3 + ["promoted", "rejected"],

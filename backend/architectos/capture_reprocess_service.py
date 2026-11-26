@@ -117,8 +117,23 @@ class CaptureReprocessMixin:
                     break
                 candidate_id = str(row["id"])
                 project_id = str(row.get("project_id") or "")
-                self._maybe_auto_accept_chat_candidate(row, policy, caller_project_id=project_id or None, refresh_duplicates=False)
+                promoted = self._maybe_auto_accept_chat_candidate(row, policy, caller_project_id=project_id or None, refresh_duplicates=False)
                 projects.add(project_id or "architectos")
+                if self._auto_saved(promoted):
+                    # Counted in the capture stats as a live turn's write is.
+                    self._record_keeper_event(
+                        project_id or "architectos",
+                        str(row.get("source_ref") or ""),
+                        "session_keeper",
+                        "auto_accepted",
+                        f"Auto-accepted queued session fact: {row.get('label')}",
+                        {
+                            "candidate_id": candidate_id,
+                            "node_id": (promoted.get("memory") or {}).get("id"),
+                            "trigger": "queue_reprocess",
+                            "template": str(dict(row.get("metadata") or {}).get("template") or ""),
+                        },
+                    )
                 items.append(self._reprocessed_item(candidate_id))
                 _LOG.debug("capture queue reprocess candidate=%s outcome=%s", candidate_id, items[-1]["outcome"])
             after = (str(rows[-1].get("created_at") or ""), str(rows[-1]["id"]))
