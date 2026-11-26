@@ -43,7 +43,7 @@ AUTO_CAPTURE_RETRY_MINUTES = (1, 5, 15, 60)
 # Auto-capture outcomes the capture stats count as saved, and the dropped ones per reason shown.
 AUTO_CAPTURE_SAVED_OUTCOMES = ("written", "beside", "folded")
 # Auto-capture closures that restate their target: a later one confirms the target's value.
-AUTO_CAPTURE_RESTATING_OUTCOMES = ("duplicate", "held", "folded")
+AUTO_CAPTURE_RESTATING_OUTCOMES = ("duplicate", "held")
 AUTO_CAPTURE_SKIP_REASONS = {
     "duplicate": ("duplicate", "held", "claim_held"),
     "conflict": ("conflict",),
@@ -1313,9 +1313,9 @@ class ChatSessionServiceMixin:
 
         Its confirmations: the row its own candidate came from (else its write), a row
         of any project that restated it (closed as its ``duplicate`` or ``held``, or
-        folded into it) and a fold no capture row records (a Review accept, ``memory_add``)
-        at its event's time. Rows count by capture time: a queued row decided today is
-        still the turn it came from.
+        accepted by folding into it, in Review too) and a fold no candidate row stands
+        behind (``memory_add``) at its event's time. Rows count by capture time: a card
+        accepted or a queued row decided today is still the turn it came from.
         """
         candidate_id = str(candidate.get("id") or "")
         source_id = str(node.metadata.get("candidate_id") or "")
@@ -1327,7 +1327,10 @@ class ChatSessionServiceMixin:
         folds = [
             (str(event["timestamp"]), 0)
             for event in self.repository.list_memory_events_of_type(node.id, "dedup")
-            if event["id"] not in undone and event["details"].get("action") in {"duplicate", "enrich"} and not event["details"].get("candidate_id")
+            if event["id"] not in undone
+            and event["details"].get("action") in {"duplicate", "enrich"}
+            and event["actor"] != "memory_candidate"
+            and not event["details"].get("candidate_id")
         ]
         restated = self.repository.restatement_capture_order(node.id, AUTO_CAPTURE_RESTATING_OUTCOMES)
         return max([order.get(source_id, (str(node.created_at or ""), 0)), *restated.values(), *folds]) > mine

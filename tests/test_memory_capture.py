@@ -2990,6 +2990,26 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         assert node is not None
         self.assertNotIn(secret[:10], json.dumps(node.metadata))
 
+    def test_a_card_accepted_late_confirms_the_head_when_it_was_said_not_when_it_was_accepted(self) -> None:
+        # R1 and R2 «5000», then Q «9000» queued in review; R1 and R2 are accepted after Q, R2 folding into R1's node.
+        service = ArchitectOSService(Path(self._tmp.name) / "late-accept")
+        service.update_settings({"memory_capture": {"mode": "review"}})
+        with mock.patch.object(service.ingestion_engine, "_find_duplicate", return_value=None):
+            rows = [
+                enqueue_atoms(service, [text], project="project_p", template="mcp_turn_atom", chat=chat, caller=None)[0]
+                for text, chat in ((RATE_5000, "chat-r1"), (f"{RATE_5000}.", "chat-r2"), (RATE_9000, "chat-q"))
+            ]
+        for minute, row in enumerate(rows, start=1):
+            stamp_created(service, row["id"], minute)
+        first, second, queued = rows
+        service.promote_memory_candidate(first["id"], caller_project_id="project_p")
+        service.promote_memory_candidate(second["id"], caller_project_id="project_p")
+        accepted = [service.repository.get_memory_candidate(row["id"]) or {} for row in (first, second)]
+        self.assertEqual(accepted[1].get("promoted_node_id"), accepted[0].get("promoted_node_id"), "setup: R2 folded into R1's node")
+        service.update_settings({"memory_capture": {"mode": "auto"}})
+        result = self._reprocess(service, dry_run=False)
+        self.assertEqual(plan_view(result), [(queued["id"], "replaced", accepted[0]["promoted_node_id"])], "Q was said after both: it replaces the head")
+
     # -- order, batches, limit -------------------------------------------------------------------------------
     def test_rows_are_decided_in_created_at_then_id_order_batch_by_batch_without_skipping_any(self) -> None:
         service = ArchitectOSService(Path(self._tmp.name) / "order")

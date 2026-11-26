@@ -213,15 +213,20 @@ class StorageCandidatesMixin:
         return {str(row["id"]): (str(row["created_at"]), int(row["rowid"])) for row in rows}
 
     def restatement_capture_order(self, node_id: str, outcomes: Iterable[str]) -> dict[str, tuple[str, int]]:
-        """When each row of any project whose auto capture closed on ``node_id`` with one of ``outcomes`` was captured."""
+        """When each row of any project that restated ``node_id`` was captured.
+
+        A row restated it when its auto capture closed on it with one of ``outcomes``,
+        or when it was accepted (in Review or by auto capture) by folding into it.
+        """
         names = sorted(outcomes)
         marks = ", ".join("?" for _ in names)
         with self._connect() as conn:
             rows = conn.execute(
                 f"SELECT id, {_CREATED_AT} AS created_at, rowid FROM memory_candidates "
-                "WHERE json_extract(payload, '$.metadata.auto_capture.target_id') = ? "
-                f"AND json_extract(payload, '$.metadata.auto_capture.outcome') IN ({marks})",
-                [node_id, *names],
+                "WHERE (json_extract(payload, '$.metadata.auto_capture.target_id') = ? "
+                f"AND json_extract(payload, '$.metadata.auto_capture.outcome') IN ({marks})) "
+                "OR (status = 'promoted' AND json_extract(payload, '$.promoted_node_id') = ? AND json_extract(payload, '$.metadata.dedup_merged'))",
+                [node_id, *names, node_id],
             ).fetchall()
         return {str(row["id"]): (str(row["created_at"]), int(row["rowid"])) for row in rows}
 
