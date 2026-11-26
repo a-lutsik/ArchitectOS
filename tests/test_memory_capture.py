@@ -3391,6 +3391,43 @@ class CaptureQueueReprocessTests(unittest.TestCase):
             body, status = call_handler(self.service, "_post_memory_capture_reprocess", {"dry_run": False})
         self.assertEqual((status, body["status"], body["processed"]), (HTTPStatus.CONFLICT, "stopped", 1))
 
+    def test_a_locked_database_in_the_pass_s_own_steps_stops_the_run_with_its_json_and_frees_the_lease(self) -> None:
+        repository_class = type(self.service.repository)
+        real_renew = repository_class.renew_setting_lease
+        renewals: list[int] = []
+
+        def renew_then_locked(repository: Any, *args: Any, **kwargs: Any) -> bool:
+            renewals.append(1)
+            if len(renewals) == 3:
+                raise locked()
+            return real_renew(repository, *args, **kwargs)
+
+        # On the class: the CLI builds a service of its own.
+        with mock.patch.object(repository_class, "renew_setting_lease", autospec=True, side_effect=renew_then_locked):
+            code, text = self._cli("--apply")
+        result = json.loads(text)
+        self.assertEqual((code, result["status"], result["processed"]), (1, "stopped", 2), "the lease renewal before the third row hit the lock")
+        self.assertIn("database is locked", result["error"])
+        self.assertTrue(self.service.repository.acquire_setting_lease("capture_reprocess_lock", "next-run", 600), "the lease was released")
+        self.service.repository.release_setting_lease("capture_reprocess_lock", "next-run")
+
+        real_item = ArchitectOSService._reprocessed_item  # noqa: SLF001
+        reads: list[int] = []
+
+        def item_then_locked(service: ArchitectOSService, candidate_id: str) -> dict[str, Any]:
+            reads.append(1)
+            if len(reads) == 2:
+                raise locked()
+            return real_item(service, candidate_id)
+
+        with mock.patch.object(ArchitectOSService, "_reprocessed_item", autospec=True, side_effect=item_then_locked):
+            result = self._reprocess(dry_run=False)
+        self.assertEqual((result["status"], result["processed"]), ("stopped", 1))
+
+        with mock.patch.object(repository_class, "release_setting_lease", autospec=True, side_effect=locked()):
+            result = self._reprocess(dry_run=False)
+        self.assertEqual(result["status"], "applied", "a lease that cannot be released expires by itself; the run is done")
+
     # -- logging ---------------------------------------------------------------------------------------------
     def test_the_pass_logs_start_batches_and_result_without_the_text_of_a_fact(self) -> None:
         with self.assertLogs(level="DEBUG") as logs:
