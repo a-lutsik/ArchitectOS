@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _capture_reprocess(argv: list[str]) -> int:
-    """Print the result of ``reprocess_capture_queue`` as JSON; exit 1 when it was refused."""
+    """Print the result of ``reprocess_capture_queue`` as JSON; exit 1 when it was refused or stopped midway."""
     from .paths import resolve_project_root
     from .service import ArchitectOSService
 
@@ -68,7 +68,7 @@ def _capture_reprocess(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     result = ArchitectOSService(resolve_project_root()).reprocess_capture_queue(dry_run=not args.apply)
     sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    return 1 if result["status"] in {"mode_not_auto", "busy"} else 0
+    return 1 if result["status"] in {"mode_not_auto", "busy", "stopped"} else 0
 
 
 if __name__ == "__main__":

@@ -516,7 +516,7 @@ class ArchitectOSHandler(SimpleHTTPRequestHandler):
     def _post_memory_capture_reprocess(self, match: re.Match[str], query: dict[str, list[str]], payload: dict[str, Any]) -> None:
         # Only an explicit false applies; any other body gets the plan.
         result = self.get_service().reprocess_capture_queue(dry_run=payload.get("dry_run") is not False)
-        self._json(result, HTTPStatus.CONFLICT if result["status"] in {"mode_not_auto", "busy"} else HTTPStatus.OK)
+        self._json(result, HTTPStatus.CONFLICT if result["status"] in {"mode_not_auto", "busy", "stopped"} else HTTPStatus.OK)
 
     def _get_memory_index_status(self, match: re.Match[str], query: dict[str, list[str]], payload: dict[str, Any]) -> None:
         self._json(self.get_service().memory_index_status(

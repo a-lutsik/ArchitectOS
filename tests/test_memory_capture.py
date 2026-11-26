@@ -2556,9 +2556,9 @@ class CallerProjectCaptureTests(unittest.TestCase):
 #     low_confidence, type, missing_source_ref, or "retry" (technical failure). Every row is decided through
 #     service._auto_capture_outcome(candidate, policy, caller_project_id); the caller is the candidate's own project.
 #   ArchitectOSHandler._post_memory_capture_reprocess + the POST /api/memory/capture/reprocess route; body {"dry_run": bool}
-#     (default true); 409 for mode_not_auto and busy.
+#     (default true); 409 for mode_not_auto, busy and stopped.
 #   cli.main(["capture-reprocess", "--apply"]): root from resolve_project_root() (ARCHITECTOS_ROOT) at call time, the result
-#     dict printed to stdout as JSON, exit code 1 when the status is mode_not_auto or busy.
+#     dict printed to stdout as JSON, exit code 1 when the status is mode_not_auto, busy or stopped.
 #   The lease is a row in the database (a second service on the same root sees it) and is released when the run ends, also
 #   when it dies on an exception that is not an Exception.
 # ---------------------------------------------------------------------------------------------------------
@@ -3209,6 +3209,23 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(text)["status"], "mode_not_auto")
         self.assertEqual(db_dump(self.service), before)
+
+    def test_the_cli_and_the_http_route_report_a_stopped_run_as_not_done(self) -> None:
+        real = ArchitectOSService._auto_capture_outcome  # noqa: SLF001
+
+        def to_review_after_one_row(service: ArchitectOSService, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return real(service, *args, **kwargs)
+            finally:
+                service.update_settings({"memory_capture": {"mode": "review"}})
+
+        # On the class: the CLI builds a service of its own.
+        with mock.patch.object(ArchitectOSService, "_auto_capture_outcome", autospec=True, side_effect=to_review_after_one_row):
+            code, text = self._cli("--apply")
+            self.assertEqual((code, json.loads(text)["status"], json.loads(text)["processed"]), (1, "stopped", 1))
+            self.service.update_settings({"memory_capture": {"mode": "auto"}})
+            body, status = call_handler(self.service, "_post_memory_capture_reprocess", {"dry_run": False})
+        self.assertEqual((status, body["status"], body["processed"]), (HTTPStatus.CONFLICT, "stopped", 1))
 
     # -- logging ---------------------------------------------------------------------------------------------
     def test_the_pass_logs_start_batches_and_result_without_the_text_of_a_fact(self) -> None:
