@@ -1315,7 +1315,9 @@ class ChatSessionServiceMixin:
         of any project that restated it (closed as its ``duplicate`` or ``held``, or
         accepted by folding into it, in Review too) and a fold no candidate row stands
         behind (``memory_add``) at its event's time. Rows count by capture time: a card
-        accepted or a queued row decided today is still the turn it came from.
+        accepted or a queued row decided today is still the turn it came from. Only
+        what was decided on this write of the node counts: an id written anew over its
+        archived or deleted node does not inherit that node's confirmations.
         """
         candidate_id = str(candidate.get("id") or "")
         source_id = str(node.metadata.get("candidate_id") or "")
@@ -1323,17 +1325,19 @@ class ChatSessionServiceMixin:
         mine = order.get(candidate_id)
         if mine is None:
             return False
+        written = str(node.created_at or "")
         undone = set(node.metadata.get("dedup_undone") or [])
         folds = [
             (str(event["timestamp"]), 0)
             for event in self.repository.list_memory_events_of_type(node.id, "dedup")
-            if event["id"] not in undone
+            if str(event["timestamp"]) >= written
+            and event["id"] not in undone
             and event["details"].get("action") in {"duplicate", "enrich"}
             and event["actor"] != "memory_candidate"
             and not event["details"].get("candidate_id")
         ]
-        restated = self.repository.restatement_capture_order(node.id, AUTO_CAPTURE_RESTATING_OUTCOMES)
-        return max([order.get(source_id, (str(node.created_at or ""), 0)), *restated.values(), *folds]) > mine
+        restated = self.repository.restatement_capture_order(node.id, AUTO_CAPTURE_RESTATING_OUTCOMES, written)
+        return max([order.get(source_id, (written, 0)), *restated.values(), *folds]) > mine
 
     def _close_auto_capture(
         self, candidate: dict[str, Any], outcome: str, reason: str, target_id: str = "", *, held_by: str = ""

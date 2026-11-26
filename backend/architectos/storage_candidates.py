@@ -212,11 +212,13 @@ class StorageCandidatesMixin:
             rows = conn.execute(f"SELECT id, {_CREATED_AT} AS created_at, rowid FROM memory_candidates WHERE id IN ({marks})", ids).fetchall()
         return {str(row["id"]): (str(row["created_at"]), int(row["rowid"])) for row in rows}
 
-    def restatement_capture_order(self, node_id: str, outcomes: Iterable[str]) -> dict[str, tuple[str, int]]:
-        """When each row of any project that restated ``node_id`` was captured.
+    def restatement_capture_order(self, node_id: str, outcomes: Iterable[str], since: str) -> dict[str, tuple[str, int]]:
+        """When each row of any project that restated ``node_id`` at or after ``since`` was captured.
 
         A row restated it when its auto capture closed on it with one of ``outcomes``,
         or when it was accepted (in Review or by auto capture) by folding into it.
+        ``since`` is when this node was written: an id written anew after its node was
+        archived or deleted does not take the rows decided on the earlier node.
         """
         names = sorted(outcomes)
         marks = ", ".join("?" for _ in names)
@@ -224,9 +226,11 @@ class StorageCandidatesMixin:
             rows = conn.execute(
                 f"SELECT id, {_CREATED_AT} AS created_at, rowid FROM memory_candidates "
                 "WHERE (json_extract(payload, '$.metadata.auto_capture.target_id') = ? "
-                f"AND json_extract(payload, '$.metadata.auto_capture.outcome') IN ({marks})) "
-                "OR (status = 'promoted' AND json_extract(payload, '$.promoted_node_id') = ? AND json_extract(payload, '$.metadata.dedup_merged'))",
-                [node_id, *names, node_id],
+                f"AND json_extract(payload, '$.metadata.auto_capture.outcome') IN ({marks}) "
+                "AND json_extract(payload, '$.rejected_at') >= ?) "
+                "OR (status = 'promoted' AND json_extract(payload, '$.promoted_node_id') = ? AND json_extract(payload, '$.metadata.dedup_merged') "
+                "AND json_extract(payload, '$.promoted_at') >= ?)",
+                [node_id, *names, since, node_id, since],
             ).fetchall()
         return {str(row["id"]): (str(row["created_at"]), int(row["rowid"])) for row in rows}
 

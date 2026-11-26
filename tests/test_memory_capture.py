@@ -2990,6 +2990,62 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         assert node is not None
         self.assertNotIn(secret[:10], json.dumps(node.metadata))
 
+    def test_a_revived_node_id_does_not_inherit_the_confirmations_of_the_node_it_replaced(self) -> None:
+        # The label id is the first 72 characters: «…after 30 minutes» revives the archived «…after 20 minutes» node's id in place.
+        retries = "The nightly reconciliation job of the billing ledger service in the eu-west production region retries a failed batch after {} minutes"
+        service = ArchitectOSService(Path(self._tmp.name) / "revived")
+        first = enqueue_atoms(service, [retries.format(20)], project="project_p", template="mcp_turn_atom", chat="chat-0")[0]
+        repeat = enqueue_atoms(service, [retries.format(20)], project="project_p", template="mcp_turn_atom", chat="chat-r")[0]
+        stamp_created(service, first["id"], 0)
+        decided = service.repository.get_memory_candidate(repeat["id"]) or {}
+        self.assertEqual(capture_state(decided).get("outcome"), "duplicate", "setup: «20» repeated at 11:00")
+        service.repository.update_memory_candidate({**decided, "created_at": "2026-11-01T11:00:00Z", "rejected_at": "2026-11-01T11:00:00Z"})
+        old_id = str((service.repository.get_memory_candidate(first["id"]) or {}).get("promoted_node_id"))
+        service.undo_auto_capture({"candidate_id": first["id"]})
+        service.update_settings({"memory_capture": {"mode": "review"}})
+        queued = []
+        with mock.patch.object(service.ingestion_engine, "_find_duplicate", return_value=None):
+            for value, chat in ((30, "chat-q30"), (40, "chat-q40")):
+                queued.append(enqueue_atoms(service, [retries.format(value)], project="project_p", template="mcp_turn_atom", chat=chat, caller=None)[0])
+        service.update_settings({"memory_capture": {"mode": "auto"}})
+        for row, minute in zip(queued, (5, 6), strict=True):
+            stamp_created(service, row["id"], minute)
+        result = self._reprocess(service, dry_run=False)
+        self.assertEqual([(item["outcome"], item.get("node_id") or item.get("target_id")) for item in result["items"]][0], ("written", old_id), "setup: «30» revives the id")
+        self.assertEqual(result["items"][1]["outcome"], "replaced", "the repeat of 11:00 confirmed the archived «20», not «30»")
+        self.assertEqual([node.text.rsplit("\n", 1)[-1] for node in live_atoms(service, "project_p")], [retries.format(40)])
+
+    def test_a_node_id_written_anew_after_deletion_or_merge_does_not_inherit_an_explicit_add_on_the_earlier_node(self) -> None:
+        retries = "The nightly reconciliation job of the billing ledger service in the eu-west production region retries a failed batch after {} minutes"
+        for status in ("deleted", "merged"):
+            with self.subTest(status=status):
+                service = ArchitectOSService(Path(self._tmp.name) / f"gone-{status}")
+                first = enqueue_atoms(service, [retries.format(20)], project="project_p", template="mcp_turn_atom", chat="chat-0")[0]
+                stamp_created(service, first["id"], 0)
+                node = service.repository.get_node(str((service.repository.get_memory_candidate(first["id"]) or {}).get("promoted_node_id")))
+                assert node is not None
+                restated = service.add_memory(
+                    {"label": node.label, "text": node.text, "type": node.type, "scope": node.scope, "project_id": "project_p"}, caller_project_id="project_p",
+                )
+                self.assertEqual((restated.get("id"), restated.get("dedup_merged")), (node.id, True), "setup: memory_add folded «20» into the node")
+                with service.repository._connect() as conn:  # noqa: SLF001 - the add happened at 11:00
+                    conn.execute("UPDATE memory_node_events SET timestamp = ? WHERE node_id = ? AND event_type = 'dedup'", ("2026-11-01T11:00:00Z", node.id))
+                gone = service.repository.get_node(node.id)
+                assert gone is not None
+                gone.status = status
+                service.repository.upsert_node(gone)
+                service.update_settings({"memory_capture": {"mode": "review"}})
+                queued = []
+                with mock.patch.object(service.ingestion_engine, "_find_duplicate", return_value=None):
+                    for value, chat in ((30, "chat-q30"), (40, "chat-q40")):
+                        queued.append(enqueue_atoms(service, [retries.format(value)], project="project_p", template="mcp_turn_atom", chat=chat, caller=None)[0])
+                service.update_settings({"memory_capture": {"mode": "auto"}})
+                for row, minute in zip(queued, (5, 6), strict=True):
+                    stamp_created(service, row["id"], minute)
+                result = self._reprocess(service, dry_run=False)
+                self.assertEqual((result["items"][0]["outcome"], result["items"][0].get("node_id")), ("written", node.id), "setup: «30» writes the id anew")
+                self.assertEqual(result["items"][1]["outcome"], "replaced", "the add of 11:00 restated the earlier node, not «30»")
+
     def test_a_card_accepted_late_confirms_the_head_when_it_was_said_not_when_it_was_accepted(self) -> None:
         # R1 and R2 «5000», then Q «9000» queued in review; R1 and R2 are accepted after Q, R2 folding into R1's node.
         service = ArchitectOSService(Path(self._tmp.name) / "late-accept")
