@@ -13,6 +13,7 @@ from typing import Any
 from .candidate_identity import candidate_origin_key
 from .memory_dedup import DedupDecision, source_hash
 from .models import MemoryNode, owned_by, utc_now
+from .storage import sanitize_text
 
 _LOG = logging.getLogger(__name__)
 
@@ -491,6 +492,9 @@ class IngestionCandidatesMixin:
         ):
             if meta.get(key) not in (None, "", [], {}):
                 payload[key] = meta[key]
+        if "evidence" in payload:
+            # Rows queued before their evidence was redacted still hold the raw statement.
+            payload["evidence"] = sanitize_text(str(payload["evidence"]))[0]
         return payload
 
     def _link_chat_session_relations(self, node, candidate: dict[str, Any]) -> None:

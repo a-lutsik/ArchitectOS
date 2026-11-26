@@ -145,7 +145,8 @@ def annotate_fact(fact: dict[str, Any]) -> dict[str, Any]:
         annotated["type"] = "Preference"
     elif not annotated.get("type"):
         annotated["type"] = classify_fact_type(text)
-    annotated.setdefault("evidence", text[:240])
+    # Whole: the candidate redacts the evidence, then cuts it.
+    annotated.setdefault("evidence", text)
     return annotated
 
 

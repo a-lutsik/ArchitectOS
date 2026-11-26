@@ -1881,6 +1881,25 @@ class CapturePolicyServiceTests(unittest.TestCase):
         assert node is not None
         self.assertNotIn(secret, json.dumps(node.metadata))
 
+    def test_the_evidence_of_a_fact_keeps_no_secret_its_text_redacts(self) -> None:
+        secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+        lead = f"{LONG_FACT_STAGING} and its upload key is "
+        facts = {
+            "short": f"The nightly export job uploads with the key {secret}",
+            # Ten characters of the secret before the 240th: cut first, they are too short to be redacted.
+            "straddling": f"{(lead * 2)[:229]} {secret}",
+        }
+        for name, fact in facts.items():
+            with self.subTest(fact=name):
+                project = new_project()
+                enqueue_atoms(self.service, [fact], project=project)
+                row = candidates_of(self.service, project)[0]
+                self.assertNotIn(secret[:10], row["text"], "premise: the candidate text is redacted")
+                self.assertNotIn(secret[:10], json.dumps(row), "nowhere in the candidate row, its evidence included")
+                node = self.service.repository.get_node(str(row["promoted_node_id"]))
+                assert node is not None
+                self.assertNotIn(secret[:10], json.dumps(node.metadata))
+
     # -- review of stage 3 ---------------------------------------------------------------------------------
     def _fail_then(self, project: str, text: str, template: str = "chat_session_atom", chat: str = "chat-1") -> Any:
         """Capture ``text`` in a turn whose write fails (a retry row of attempt 1); returns the patched clock context."""
@@ -2903,6 +2922,22 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         repeat = self._repeat_head(service, "chat-26")
         self.assertEqual(capture_state(repeat).get("outcome"), "duplicate", "setup: the repeat of 26.11 is a duplicate of X")
         self._assert_queued_value_is_stale(service, accepted, queued)
+
+    def test_a_queued_row_whose_evidence_kept_a_secret_writes_a_node_without_it(self) -> None:
+        # Rows queued before the evidence was redacted hold the raw statement there.
+        secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+        service = ArchitectOSService(Path(self._tmp.name) / "evidence")
+        service.update_settings({"memory_capture": {"mode": "review"}})
+        fact = f"The nightly export job uploads with the key {secret}"
+        queued = enqueue_atoms(service, [fact], project="project_p", template="mcp_turn_atom", chat="chat-e", caller=None)[0]
+        queued["metadata"]["evidence"] = fact
+        service.repository.update_memory_candidate(queued)
+        service.update_settings({"memory_capture": {"mode": "auto"}})
+        result = self._reprocess(service, dry_run=False)
+        self.assertEqual([item["outcome"] for item in result["items"]], ["written"])
+        node = service.repository.get_node(result["items"][0]["node_id"])
+        assert node is not None
+        self.assertNotIn(secret[:10], json.dumps(node.metadata))
 
     # -- order, batches, limit -------------------------------------------------------------------------------
     def test_rows_are_decided_in_created_at_then_id_order_batch_by_batch_without_skipping_any(self) -> None:

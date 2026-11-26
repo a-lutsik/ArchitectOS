@@ -373,7 +373,8 @@ class ChatSessionServiceMixin:
                     "fact_key": sanitize_text(fact_text)[0],
                     "fact_source": fact.get("source") or "session",
                     "kind": fact.get("kind") or "project",
-                    "evidence": fact.get("evidence") or fact_text[:240],
+                    # Redacted before the cut: a secret cut in two keeps a prefix too short to be redacted.
+                    "evidence": sanitize_text(str(fact.get("evidence") or fact_text))[0][:240],
                     "capture_signals": list(fact.get("signals") or []),
                     "trigger": trigger,
                     "session_revision": revision,
