@@ -2974,19 +2974,28 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         self.assertEqual(capture_state(repeat).get("outcome"), "duplicate", "setup: the repeat of 26.11 is a duplicate of X")
         self._assert_queued_value_is_stale(service, accepted, queued)
 
-    def test_a_queued_row_whose_evidence_kept_a_secret_writes_a_node_without_it(self) -> None:
+    def test_queued_rows_whose_evidence_kept_a_secret_keep_none_once_the_pass_decided_them(self) -> None:
         # Rows queued before the evidence was redacted hold the raw statement there.
         secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD"
-        service = ArchitectOSService(Path(self._tmp.name) / "evidence")
-        service.update_settings({"memory_capture": {"mode": "review"}})
+        service, _accepted, stale = self._accepted_head_and_queued_value("evidence")
+        self._repeat_head(service, "chat-26")
         fact = f"The nightly export job uploads with the key {secret}"
-        queued = enqueue_atoms(service, [fact], project="project_p", template="mcp_turn_atom", chat="chat-e", caller=None)[0]
-        queued["metadata"]["evidence"] = fact
-        service.repository.update_memory_candidate(queued)
+        service.update_settings({"memory_capture": {"mode": "review"}})
+        with mock.patch.object(service.ingestion_engine, "_find_duplicate", return_value=None):
+            rows = [stale] + [
+                enqueue_atoms(service, [text], project="project_p", template="mcp_turn_atom", chat=chat, caller=None)[0]
+                for text, chat in ((fact, "chat-e1"), (f"{fact}.", "chat-e2"))
+            ]
         service.update_settings({"memory_capture": {"mode": "auto"}})
+        for minute, row in enumerate(rows, start=5):
+            stored = service.repository.get_memory_candidate(row["id"]) or {}
+            service.repository.update_memory_candidate({**stored, "created_at": f"2026-11-01T10:{minute:02d}:00Z", "metadata": {**stored["metadata"], "evidence": fact}})
         result = self._reprocess(service, dry_run=False)
-        self.assertEqual([item["outcome"] for item in result["items"]], ["written"])
-        node = service.repository.get_node(result["items"][0]["node_id"])
+        self.assertEqual([item["outcome"] for item in result["items"]], ["stale", "written", "duplicate"])
+        for row in rows:
+            with self.subTest(outcome=capture_state(service.repository.get_memory_candidate(row["id"]) or {}).get("outcome")):
+                self.assertNotIn(secret[:10], json.dumps(service.repository.get_memory_candidate(row["id"])), "the decided row keeps no raw evidence")
+        node = service.repository.get_node(result["items"][1]["node_id"])
         assert node is not None
         self.assertNotIn(secret[:10], json.dumps(node.metadata))
 

@@ -40,6 +40,12 @@ def _sanitize_text(value: str) -> tuple[str, bool]:
     return sanitize_text(value)
 
 
+def _sanitize_payload(value: Any) -> tuple[Any, bool]:
+    from .storage import sanitize_payload
+
+    return sanitize_payload(value)
+
+
 class StorageCandidatesMixin:
     def upsert_memory_candidate(self, candidate: dict[str, Any]) -> dict[str, Any]:
         candidate = dict(candidate)
@@ -562,9 +568,13 @@ class StorageCandidatesMixin:
 
         Compare-and-swap for every status change (auto capture, Review accept/reject,
         TTL sweep): a row another path decided in between is never overwritten, and
-        ``CandidateStatusChanged`` is raised instead.
+        ``CandidateStatusChanged`` is raised instead. The evidence is redacted: rows
+        captured before it was redacted at capture keep no secret once decided.
         """
         candidate = dict(candidate)
+        meta = dict(candidate.get("metadata") or {})
+        if "evidence" in meta:
+            candidate["metadata"] = {**meta, "evidence": _sanitize_payload(meta["evidence"])[0]}
         candidate["updated_at"] = utc_now()
         source_col = str(candidate.get("source_type") or "manual").strip() or "manual"
         candidate["source_type"] = source_col
