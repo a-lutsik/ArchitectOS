@@ -218,7 +218,7 @@ class CaptureReprocessMixin:
         return item
 
     def _reprocessed_item(self, candidate_id: str) -> dict[str, Any]:
-        """What the pass did to a row, read back from it: its auto-capture outcome, or ``retry`` while one waits."""
+        """What the pass did to a row, read back from it: its auto-capture outcome (and its reason), or ``retry`` while one waits."""
         row = self.repository.get_memory_candidate(candidate_id) or {}
         state = dict(dict(row.get("metadata") or {}).get("auto_capture") or {})
         if row.get("status") == "candidate":
@@ -226,6 +226,8 @@ class CaptureReprocessMixin:
         else:
             outcome = str(state.get("outcome") or "decided_elsewhere")
         item = {"candidate_id": candidate_id, "outcome": outcome}
+        if state.get("reason"):
+            item["reason"] = str(state["reason"])
         if state.get("target_id"):
             item["target_id"] = str(state["target_id"])
         if row.get("promoted_node_id"):

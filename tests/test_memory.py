@@ -3124,7 +3124,44 @@ class ArchitectOSMemoryTests(unittest.TestCase):
         self.assertTrue(redacted)
         self.assertIn("[REDACTED]", text)
 
-
+    def test_sanitize_text_redacts_key_shaped_tokens_and_keeps_hyphenated_words(self) -> None:
+        key = "abcdefghijklmnop1234"
+        for kept in (
+            "<task-notification> arrived for the hook",
+            "see risk-assessment-2026 for the rollout",
+            "the disk-utilization-alerts dashboard",
+            "the mask-rcnn-resnet50-fpn model and ask-the-right-questions",
+            "Forbearer abcdefghijklmnopqrstuvwxyz",
+            "the ourgithub_pat_abcdefghijklmnop template",
+            "Use Bearer authentication for the API",
+            "an sk-learn-compatible-estimator API",
+        ):
+            with self.subTest(kept=kept):
+                self.assertEqual(sanitize_text(kept), (kept, False))
+        for secret in (
+            f"OPENAI_API_KEY sk-proj-{key}",
+            f"key (sk-{key})",
+            "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx-yz_0123456789AbCdEf",
+            f"Bearer {key}",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.c2lnbmF0dXJl",
+            f"use github_pat_{key}",
+            f"GH_TOKEN_github_pat_{key}",
+            f"export OPENAI_sk-{key}",
+            # After an escape or an encoding the token still starts right after a letter.
+            f'{{"stdout":"Your key:\\nsk-proj-{key}"}}',
+            f"\x1b[32msk-proj-{key}\x1b[0m",
+            f"\x1b[1mBearer {key}",
+            f"key%3Dsk-{key}",
+            f"q=%20sk-{key}",
+            f"\\r\\nsk-{key}",
+            f"\\tBearer {key}",
+            f"\\x1b[0mgithub_pat_{key}",
+        ):
+            with self.subTest(secret=secret):
+                text, redacted = sanitize_text(secret)
+                self.assertTrue(redacted)
+                self.assertNotIn(key, text)
+                self.assertNotIn("1234", text.replace("[REDACTED]", ""))
 
     def test_security_preview_and_storage_redact_sensitive_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

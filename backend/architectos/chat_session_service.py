@@ -20,13 +20,15 @@ from pathlib import Path
 from typing import Any, Iterable, TypeGuard
 
 from .adapters_base import is_local_memory_stub_text
-from .candidate_identity import AUTO_CAPTURE_MODE, candidate_claim_key, candidate_origin_key
+from .candidate_identity import AUTO_CAPTURE_MODE, candidate_claim_key, candidate_origin_key, candidate_statement
+from .capture_noise import split_harness_prompt, statement_noise
 from .chat_memory import (
     collapse_similar_facts,
     evaluate_chat_turn,
     facts_from_markdown_summary,
     infer_fact_subject,
 )
+from .fact_signals import KEEP_REQUEST_SIGNALS
 from .ingestion_candidates import DedupTargetChanged
 from .mcp_server import MCP_BIND_FILENAME, read_mcp_bind_project_id
 from .memory_capture import annotate_fact, auto_threshold, filter_facts_for_policy
@@ -49,6 +51,7 @@ AUTO_CAPTURE_SKIP_REASONS = {
     "conflict": ("conflict",),
     "low_confidence": ("low_confidence",),
     "other": ("type", "missing_source_ref", "stale", "write_failed"),
+    "noise": ("noise",),
 }
 
 
@@ -351,7 +354,8 @@ class ChatSessionServiceMixin:
             fact_text = str(fact.get("text") or "").strip()
             if len(fact_text) < 18:
                 continue
-            label_seed = fact_text[:72]
+            # Redacted before the cut, as the evidence is: a key cut in two may no longer look like one.
+            label_seed = sanitize_text(fact_text)[0][:72]
             fact_subject = str(fact.get("subject") or "").strip() or infer_fact_subject(fact_text)
             candidate = {
                 # The whole statement: two facts of one turn that share a long opening are two candidates.
@@ -375,7 +379,8 @@ class ChatSessionServiceMixin:
                     "kind": fact.get("kind") or "project",
                     # Redacted before the cut: a secret cut in two keeps a prefix too short to be redacted.
                     "evidence": sanitize_text(str(fact.get("evidence") or fact_text))[0][:240],
-                    "capture_signals": list(fact.get("signals") or []),
+                    # A request to keep the fact the person made in their own words, also when the fact restates them.
+                    "capture_signals": list(dict.fromkeys([*(fact.get("signals") or []), *(fact.get("requested") or [])])),
                     "trigger": trigger,
                     "session_revision": revision,
                     "chat_memory_mode": mode,
@@ -953,6 +958,8 @@ class ChatSessionServiceMixin:
         actual_project_id = caller_project_id or "architectos"
         user = str(user_text or "").strip()
         assistant = str(assistant_text or "").strip()
+        # Only the person's words are mined; harness text (reminders, notifications) never is.
+        human, harness_blocks = split_harness_prompt(str(user_text or ""))
         if hook:
             packed = self.hook_context(
                 user or assistant, project_id=actual_project_id, scope=scope, limit=limit,
@@ -965,10 +972,13 @@ class ChatSessionServiceMixin:
         mode = policy["chat_memory_mode"]
         source_ref = stable_id("mcp_turn", actual_project_id, user[:240], assistant[:240])
         trigger = f"hook_turn:{client}" if client else "mcp_turn"
-        if capture:
-            verdict = evaluate_chat_turn(user, assistant, mode=mode)
+        if capture and harness_blocks and not human:
+            # A machine-written turn: the reply to it is no person's dialog either.
+            facts, extraction, kept, reason = [], {"extractor": None}, False, "harness_turn"
+        elif capture:
+            verdict = evaluate_chat_turn(human, assistant, mode=mode)
             facts, extraction = self._capture_facts_for_turn(
-                user, assistant, verdict, project_id=actual_project_id, known_hits=packed.get("hits") or [],
+                human, assistant, verdict, project_id=actual_project_id, known_hits=packed.get("hits") or [],
                 chat_id=source_ref, trigger=trigger, policy=policy,
             )
             kept = bool(facts) if extraction.get("extractor") == "llm" else bool(verdict.keep)
@@ -1024,10 +1034,16 @@ class ChatSessionServiceMixin:
                     "hits": len(hits),
                     "atoms": len(atoms),
                     "extractor": extraction.get("extractor"),
+                    **({"reason": reason, "harness_blocks": harness_blocks} if harness_blocks else {}),
                 },
             )
         except Exception as exc:  # noqa: BLE001 - counters must never break the turn
             _LOG.warning("agent turn event skipped for project %s: %s", actual_project_id, exc)
+        if harness_blocks:
+            _LOG.info(
+                "memory turn project=%s trigger=%s: harness text cut (%s), human chars=%d, reason=%s atoms=%d",
+                actual_project_id, trigger, ",".join(harness_blocks), len(human), reason, len(atoms),
+            )
         _LOG.debug(
             "memory turn project=%s trigger=%s hits=%s atoms=%s pack_tokens=%s timing=%s",
             actual_project_id, trigger, len(hits), len(atoms), pack_tokens, timing,
@@ -1128,10 +1144,15 @@ class ChatSessionServiceMixin:
     def _auto_capture_outcome(
         self, candidate: dict[str, Any], policy: dict[str, Any], caller_project_id: str | None, *, refresh_duplicates: bool = True
     ) -> dict[str, Any] | None:
-        """Drop the atom without a source turn, below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
+        """Drop the atom without a source turn, of harness or workflow residue, below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
         meta = dict(candidate.get("metadata") or {})
         if not str(candidate.get("source_ref") or "").strip():
             return self._close_auto_capture(candidate, "missing_source_ref", "the atom names no turn it came from")
+        asked = any(name in (meta.get("capture_signals") or []) for name in KEEP_REQUEST_SIGNALS)
+        noise = "" if asked else statement_noise(candidate_statement(candidate))
+        if noise:
+            _LOG.info("auto capture candidate=%s project=%s: noise rule %s", candidate.get("id"), candidate.get("project_id"), noise.split(":", 1)[0])
+            return self._close_auto_capture(candidate, "noise", noise)
         confidence = float(candidate.get("confidence") or 0.0)
         threshold = auto_threshold(policy, str(meta.get("kind") or "project"))
         if confidence < threshold:

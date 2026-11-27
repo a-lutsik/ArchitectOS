@@ -181,6 +181,10 @@ def fact_confidence(text: str, source: str, signals: dict[str, bool] | None = No
     return round(max(0.5, min(0.95, score)), 2)
 
 
+# Signals of a person asking to keep a fact ("Remember: …", "Decision: …"): such a fact is never judged as noise.
+KEEP_REQUEST_SIGNALS = ("explicit_save", "marker")
+
+
 def signal_names(signals: dict[str, bool]) -> list[str]:
     return [name for name, hit in signals.items() if hit]
 

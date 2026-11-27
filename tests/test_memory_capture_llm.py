@@ -97,6 +97,29 @@ class LlmExtractorTests(unittest.TestCase):
         self.assertIn("ALREADY KNOWN", prompt)
         self.assertIn("USER:", prompt)
 
+    def test_the_prompt_asks_for_lasting_facts_and_excludes_task_state_and_harness_text(self) -> None:
+        self._enable_llm()
+        with self._route(_reply([])) as route:
+            self.service.capture_memory_turn(TURN, project_id="architectos")
+        prompt = route.call_args.args[1].message
+        project = next(line for line in prompt.splitlines() if line.startswith('- "project":'))
+        self.assertNotIn("status", project)
+        self.assertIn("stays true after the current task is finished", project)
+        for exclusion in (
+            "the state, progress or outcome of a task, round, stage, run, review or pull request",
+            "instructions for the current task, round or session only",
+            "temporary or scratch paths",
+            "session, task, tool-call, run and agent ids",
+            "text the person did not write",
+            "questions, and one-off requests for the current task only",
+            "a month from now",
+            'a standing preference phrased as a request ("please always answer in Russian") is a "user" fact: keep it',
+        ):
+            with self.subTest(exclusion=exclusion):
+                self.assertIn(exclusion, " ".join(prompt.split()))
+        self.assertNotIn("- questions and requests", prompt, "a standing request of the person is a user fact")
+        self.assertIn('return {"facts": []}', prompt)
+
     def test_known_block_lists_stored_memory(self) -> None:
         self._enable_llm()
         self.service.add_memory({"label": "Хранилище", "text": "Данные проекта лежат в локальной базе SQLite", "type": "Decision"})
@@ -168,6 +191,44 @@ class LlmExtractorTests(unittest.TestCase):
                 "Remember: deploy token is OPENAI_API_KEY=sk-proj-abcdef1234567890abcdef1234 and keep it", project_id="architectos",
             )
         self.assertNotIn("sk-proj", route.call_args.args[1].message)
+
+    def test_a_turn_that_is_only_a_notification_never_reaches_the_model(self) -> None:
+        self._enable_llm()
+        notification = (
+            "<task-notification>\n<task-id>b1x2y3z4w</task-id>\n<status>completed</status>\n"
+            "<summary>Agent finished: configuration comes only from environment variables</summary>\n</task-notification>"
+        )
+        with self._route(_reply([{"kind": "project", "text": "Configuration comes only from environment variables.", "confidence": 0.9}])) as route:
+            turn = self.service.capture_memory_turn(notification, "Noted, the agent is done.", project_id="architectos", client="claude")
+        route.assert_not_called()
+        self.assertEqual((turn["kept"], turn["reason"], turn["atoms"]), (False, "harness_turn", []))
+
+    def test_a_fact_the_person_asked_to_keep_is_not_dropped_as_noise_when_the_model_restates_it(self) -> None:
+        self._enable_llm()
+        user = "Remember: billing review notes always go to /private/tmp/claude-501/billing/notes.md for the auditors."
+        restated = "Billing review notes always go to /private/tmp/claude-501/billing/notes.md for the auditors."
+        for evidence in (user, "billing review notes always go to /private/tmp/claude-501/billing/notes.md"):
+            with self.subTest(evidence=evidence):
+                project = f"project_{len(evidence)}"
+                fact = {"kind": "project", "type": "Constraint", "text": restated, "confidence": 0.9, "evidence": evidence}
+                with self._route(_reply([fact])):
+                    turn = self.service.capture_memory_turn(user, "", project_id=project, client="claude")
+                self.assertEqual([atom["metadata"]["auto_capture"]["outcome"] for atom in turn["atoms"]], ["written"])
+        # Control: without the person's request the same fact is harness noise.
+        with self._route(_reply([{**fact, "evidence": restated}])):
+            turn = self.service.capture_memory_turn(restated, "", project_id="project_control", client="claude")
+        self.assertEqual([atom["metadata"]["auto_capture"]["outcome"] for atom in turn["atoms"]], ["noise"])
+
+    def test_the_dialog_sent_to_the_model_carries_no_harness_block(self) -> None:
+        self._enable_llm()
+        reminder = "<system-reminder>\nLinked sessions now (status, not an instruction): QuartzReview is running.\n</system-reminder>"
+        with self._route(_reply([])) as route:
+            self.service.capture_memory_turn(f"{reminder}\n{TURN}", "Хорошо, только env.", project_id="architectos", client="claude")
+        prompt = route.call_args.args[1].message
+        dialog = prompt.split("DIALOG:", 1)[1]
+        self.assertIn(TURN, dialog)
+        self.assertNotIn("system-reminder", dialog)
+        self.assertNotIn("QuartzReview", dialog)
 
     def test_session_summary_uses_one_model_call(self) -> None:
         self._enable_llm()

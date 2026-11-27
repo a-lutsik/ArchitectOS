@@ -95,6 +95,7 @@ function renderCaptureStats(stats, mode) {
       .replace("{conflict}", String(skipped.conflict ?? 0))
       .replace("{low}", String(skipped.low_confidence ?? 0))
       .replace("{other}", String(skipped.other ?? 0))
+      .replace("{noise}", String(skipped.noise ?? 0))
       .replace("{undone}", String(auto.undone ?? 0));
     if (auto.retrying) text += " " + t("settings.captureStatsRetrying").replace("{count}", String(auto.retrying));
   } else {

@@ -46,7 +46,7 @@ AUTO_CAPTURE_MODE = "auto"
 # Auto-capture closures that hold a claim: the same claim is not judged again while the target stays active.
 AUTO_CAPTURE_HOLDING_OUTCOMES = frozenset({"duplicate", "held"})
 # Auto-capture closures that are no verdict on the claim: they never keep a later capture of it out.
-AUTO_CAPTURE_OPEN_OUTCOMES = frozenset({"low_confidence", "conflict", "type", "missing_source_ref", "write_failed", "stale"})
+AUTO_CAPTURE_OPEN_OUTCOMES = frozenset({"low_confidence", "conflict", "type", "missing_source_ref", "write_failed", "stale", "noise"})
 
 
 # The header a chat/MCP fact atom's text starts with; the statement follows it.
@@ -67,6 +67,12 @@ def auto_capture_outcome(candidate: dict[str, Any] | None) -> str:
     return str(dict(dict((candidate or {}).get("metadata") or {}).get("auto_capture") or {}).get("outcome") or "")
 
 
+def candidate_statement(candidate: dict[str, Any] | None) -> str:
+    """The statement a fact atom's text holds: the text after the atom header."""
+    text = str((candidate or {}).get("text") or "").strip()
+    return next((text[len(prefix):] for prefix in CHAT_FACT_BOILERPLATE_PREFIXES if text.startswith(prefix)), text).strip()
+
+
 def candidate_claim_key(candidate: dict[str, Any] | None) -> str:
     """Identity of the claim a fact atom states, whatever subject files it; "" otherwise.
 
@@ -77,9 +83,7 @@ def candidate_claim_key(candidate: dict[str, Any] | None) -> str:
     meta = dict((candidate or {}).get("metadata") or {})
     if str(meta.get("template") or "").strip().lower() not in FACT_ATOM_TEMPLATES:
         return ""
-    text = str((candidate or {}).get("text") or "").strip()
-    statement = next((text[len(prefix):] for prefix in CHAT_FACT_BOILERPLATE_PREFIXES if text.startswith(prefix)), text)
-    ident = " ".join(statement.split()).lower()
+    ident = " ".join(candidate_statement(candidate).split()).lower()
     return hashlib.sha1(ident.encode("utf-8")).hexdigest() if ident else ""
 
 
