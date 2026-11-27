@@ -111,11 +111,13 @@ class LlmExtractorTests(unittest.TestCase):
             "temporary or scratch paths",
             "session, task, tool-call, run and agent ids",
             "text the person did not write",
-            "questions and requests",
+            "questions, and one-off requests for the current task only",
             "a month from now",
+            'a standing preference phrased as a request ("please always answer in Russian") is a "user" fact: keep it',
         ):
             with self.subTest(exclusion=exclusion):
                 self.assertIn(exclusion, " ".join(prompt.split()))
+        self.assertNotIn("- questions and requests", prompt, "a standing request of the person is a user fact")
         self.assertIn('return {"facts": []}', prompt)
 
     def test_known_block_lists_stored_memory(self) -> None:
