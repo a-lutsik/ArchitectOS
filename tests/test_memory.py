@@ -2122,17 +2122,8 @@ class ArchitectOSMemoryTests(unittest.TestCase):
         ):
             with self.subTest(kind=kind, ids="id" in rows[0]), tempfile.TemporaryDirectory() as tmp:
                 feed = [dict(row) for row in rows]
-
-                def fake_request(http_cfg: dict[str, Any], max_bytes: int = 0) -> tuple[int, str, bytes, str]:
-                    return 200, "application/json", json.dumps(feed).encode("utf-8"), "https://tracker.example/api/items"
-
-                service = ArchitectOSService(Path(tmp))
-                source = service.create_source({
-                    "project_id": "architectos", "kind": kind, "name": "Feed",
-                    "config": {"driver": "http", "http": {"url": "https://tracker.example/api/items", "extract": {"mode": "json"}}, "enabled": True},
-                })
-                payload = {"project_id": "architectos", "sources": [source["id"]], "limit": 0}
-                with mock.patch("backend.architectos.source_remote._http_request", fake_request):
+                service, payload = self._feed_service(tmp, kind)
+                with self._serving_feed(feed):
                     service.ingest_memory(payload)
                     before = self._live_nodes(service, "Feed: ")
                     feed.insert(0, {"id": "9", **hiring} if "id" in rows[0] else dict(hiring))
@@ -2144,6 +2135,48 @@ class ArchitectOSMemoryTests(unittest.TestCase):
                 self.assertEqual(len([node for node in service.repository.list_nodes() if node.label.startswith("Feed: ") and node.status == "active"]), 3)
                 if "id" in rows[0]:
                     self.assertEqual(sorted(ref.rsplit("#", 1)[-1] for _, ref, _, _ in nodes), ["7", "8", "9"])
+
+    @staticmethod
+    def _feed_service(tmp: str, kind: str, ingest_mode: str = "memory") -> tuple[ArchitectOSService, dict[str, Any]]:
+        service = ArchitectOSService(Path(tmp))
+        source = service.create_source({
+            "project_id": "architectos", "kind": kind, "name": "Feed",
+            "config": {"driver": "http", "ingest_mode": ingest_mode, "http": {"url": "https://tracker.example/api/items", "extract": {"mode": "json"}}, "enabled": True},
+        })
+        return service, {"project_id": "architectos", "sources": [source["id"]], "limit": 0}
+
+    @staticmethod
+    def _serving_feed(feed: list[dict[str, str]]) -> Any:
+        """Patch the HTTP source to answer with ``feed`` as it is at each request."""
+        def fake_request(http_cfg: dict[str, Any], max_bytes: int = 0) -> tuple[int, str, bytes, str]:
+            return 200, "application/json", json.dumps(feed).encode("utf-8"), "https://tracker.example/api/items"
+
+        return mock.patch("backend.architectos.source_remote._http_request", fake_request)
+
+    def test_queued_http_json_rows_with_ids_each_keep_their_own_card(self) -> None:
+        feed = [
+            {"id": "101", "title": "Ledger migration", "body": self.TRACKER_BODIES["i1"]},
+            {"id": "102", "title": "Dashboard palette", "body": self.TRACKER_BODIES["i2"]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            service, payload = self._feed_service(tmp, "docs", "candidates")
+
+            def cards(status: str | None) -> list[str]:
+                return sorted(card["label"] for card in service.repository.list_memory_candidates("architectos", status=status, limit=None) if card["label"].startswith("Feed: "))
+
+            with self._serving_feed(feed):
+                service.ingest_memory(payload)
+                # A row added on top must not take the card of the row that sat at its position.
+                feed.insert(0, {"id": "103", "title": "Hiring plan", "body": self.TRACKER_BODIES["i3"]})
+                service.ingest_memory(payload)
+                self.assertEqual(cards("candidate"), ["Feed: Dashboard palette", "Feed: Hiring plan", "Feed: Ledger migration"])
+                for card in service.repository.list_memory_candidates("architectos", status="candidate", limit=None):
+                    service.reject_memory_candidate(card["id"], refresh_duplicates=False)
+                feed.insert(0, {"id": "104", "title": "Vendor review", "body": "The observability vendor contract was cancelled yesterday."})
+                service.ingest_memory(payload)
+            # Decided rows stay decided; the new row still gets its card.
+            self.assertEqual(cards("candidate"), ["Feed: Vendor review"])
+            self.assertEqual(cards(None), ["Feed: Dashboard palette", "Feed: Hiring plan", "Feed: Ledger migration", "Feed: Vendor review"])
 
     def test_memory_ingest_can_explicitly_create_review_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

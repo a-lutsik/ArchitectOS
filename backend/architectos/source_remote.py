@@ -256,8 +256,8 @@ def extract_json_items(data: Any, extract: dict[str, Any] | None, *, max_items: 
         out.append({
             "label": label[:140],
             "text": text[:12000],
-            # ``ref`` is the row's position (it keys the review card); ``id`` is the row's own id, the
-            # item's identity: empty when the row has none, since the position moves as rows are added.
+            # ``id`` is the row's own id, the item's identity: empty when the row has none, since the
+            # position moves as rows are added. ``ref`` is the position: it keys only an id-less row's card.
             "ref": f"{items_path or 'item'}[{index}]",
             "id": next((value for value in (_field_value(item, name) for name in ID_FIELD_NAMES) if value), ""),
         })
@@ -295,12 +295,14 @@ def _build_http_candidates_from_response(
                 rows = rows[:preview_limit]
             candidates: list[dict[str, Any]] = []
             for row in rows:
-                ref = f"{validated}#{row['ref']}"
+                source_ref = f"{validated}#{row['id']}" if row["id"] else ""
+                # A row with its own id keys its card by it, as its node; only an id-less row falls back to its position.
+                card_key = source_ref or f"{validated}#{row['ref']}"
                 candidates.append({
-                    "id": stable_id("candidate", project_id, source_id or "http", ref),
+                    "id": stable_id("candidate", project_id, source_id or "http", card_key),
                     "project_id": project_id,
                     "source_type": kind,
-                    "source_ref": f"{validated}#{row['id']}" if row["id"] else "",
+                    "source_ref": source_ref,
                     "label": f"{source_name}: {row['label']}".strip(": ")[:180] if source_name else row["label"][:180],
                     "type": node_type,
                     "scope": "project",
