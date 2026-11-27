@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from backend.architectos.capture_noise import split_harness_prompt
+from backend.architectos.capture_noise import split_harness_prompt, statement_noise
 from backend.architectos.chat_session_service import nearest_rank
 from backend.architectos.cli import main as cli_main
 from backend.architectos.memory_capture import (
@@ -126,6 +126,34 @@ HARNESS_PROMPTS: list[tuple[str, str, str, list[str]]] = [
     ("plain human text", "  Never commit directly to main.  ", "Never commit directly to main.", []),
     ("empty", "", "", []),
 ]
+
+# Fact statements that are harness or workflow residue: (rule that drops them, statement). Synthetic.
+NOISE_STATEMENTS: list[tuple[str, str]] = [
+    ("harness_markup", "<task-notification> the billing review agent completed its pass over the exporter"),
+    # A row stored while the redaction still ate "sk-" out of "task-notification".
+    ("harness_markup", "<ta[REDACTED]> the billing review agent completed its pass over the exporter"),
+    ("harness_id", "The billing migration belongs to session local_0f8e1c2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b"),
+    ("harness_path", "Billing review notes are kept in /private/tmp/claude-501/billing/notes.md"),
+    ("md_structure", "**Stage 3.** The billing exporter writes one manifest per nightly batch"),
+    ("run_report", "The nightly billing import was run on 2026-11-20 and counted 412 rows"),
+    ("round_n", "Round 3 of the billing review closed with two open findings"),
+    ("task_artifact", "The billing findings go to BILLING-brief.md before the next step"),
+]
+# Statements no noise rule may drop.
+NOT_NOISE = [
+    "The parser returns List<String> for every billing export",
+    "The hook drops prompts that open with a <task-notification> block",
+    "`<task-notification>` blocks are machine text and are never stored",
+    "The tenant GUID 0f8e1c2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b identifies the billing workspace",
+    "Project project_8240c6430c554559 binds node_c4df01d2235579b3 to the billing constraint",
+    "Commit 7c8b656 introduced the batch indexing of decided candidates",
+    "PR 16512 introduced the supplier scope of the billing import",
+    "The billing freeze starts on 2026-12-01 at 18:00 for every team",
+    "The billing data migration must run on 2026-12-01 before the release",
+    "1. Never commit directly to main",
+    "- Always run pytest before pushing",
+]
+NOISE_ROUND = dict(NOISE_STATEMENTS)["round_n"]
 
 CLOCK_START = datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
 # Delay before the next attempt after the 1st, 2nd, 3rd and 4th failed attempt (the failed turn is attempt 1); the 5th failure closes the row.
@@ -383,6 +411,14 @@ class CapturePolicyUnitTests(unittest.TestCase):
         self.assertEqual(filter_facts_for_policy(facts, {"aggressiveness": "conservative"}), facts[:1])
         self.assertEqual(filter_facts_for_policy(facts, {"aggressiveness": "normal"}), facts)
 
+    def test_statement_noise_names_the_rule_a_statement_matches(self) -> None:
+        for rule, statement in NOISE_STATEMENTS:
+            with self.subTest(statement=statement):
+                self.assertEqual(statement_noise(statement).split(":", 1)[0], rule)
+        for statement in NOT_NOISE:
+            with self.subTest(statement=statement):
+                self.assertEqual(statement_noise(statement), "")
+
     def test_split_harness_prompt_separates_machine_text_from_the_person_s_words(self) -> None:
         for name, prompt, human, blocks in HARNESS_PROMPTS:
             with self.subTest(name=name):
@@ -542,7 +578,7 @@ class CapturePolicyServiceTests(unittest.TestCase):
         enqueue_atoms(self.service, [PREFERENCE], project=project, chat="chat-7", confidence=0.5)
         enqueue_atoms(self.service, [LONG_FACT_STAGING], project=project, chat="chat-8", node_type="Meeting")
         capture_fold(self.service, project, FOLD_A, ("chat-9", "chat-10"))
-        for outcome in ("held", "claim_held", "missing_source_ref", "stale", "write_failed"):
+        for outcome in ("held", "claim_held", "missing_source_ref", "stale", "write_failed", "noise"):
             self._seed_outcome(project, outcome)
         self._seed_outcome(project, "written", status="promoted", days=8)
         self._seed_outcome(project, "conflict", days=8)
@@ -562,7 +598,7 @@ class CapturePolicyServiceTests(unittest.TestCase):
             # written REDIS, RATE_5000 and FOLD_A[0]; beside RATE_9000; folded FOLD_A[1]. The undone CACHE_20 counts as undone only.
             "saved": 5,
             "replaced": 1,
-            "skipped": {"duplicate": 3, "conflict": 1, "low_confidence": 1, "other": 4},
+            "skipped": {"duplicate": 3, "conflict": 1, "low_confidence": 1, "other": 4, "noise": 1},
             "undone": 1,
             "retrying": 1,
         })
@@ -1800,6 +1836,61 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(len(closed_for(self.service, project, "missing_source_ref")), 1)
         self._assert_queue_empty(project)
 
+    def test_an_auto_atom_of_harness_residue_is_closed_as_noise_and_writes_nothing(self) -> None:
+        for (rule, statement), template in itertools.product(NOISE_STATEMENTS, TURN_TEMPLATES):
+            with self.subTest(statement=statement, template=template):
+                project = new_project()
+                enqueue_atoms(self.service, [statement], project=project, template=template)
+                self.assertEqual(atom_nodes(self.service, project), [])
+                closed = closed_for(self.service, project, "noise")
+                self.assertEqual([capture_state(row)["reason"].split(":", 1)[0] for row in closed], [rule])
+                self._assert_queue_empty(project)
+        project = new_project()
+        enqueue_atoms(self.service, [NOISE_ROUND], project=project, confidence=0.5)
+        self.assertEqual(len(closed_for(self.service, project, "noise")), 1, "judged before the confidence threshold")
+
+    def test_an_atom_the_person_asked_to_keep_is_not_judged_as_noise(self) -> None:
+        for statement in (f"Remember: {NOISE_ROUND}", f"Decision: {NOISE_ROUND}"):
+            with self.subTest(statement=statement):
+                project = new_project()
+                enqueue_atoms(self.service, [statement], project=project)
+                self.assertEqual([node.text.endswith(statement) for node in live_atoms(self.service, project)], [True])
+                self.assertEqual(closed_for(self.service, project, "noise"), [])
+
+    def test_review_mode_queues_an_atom_of_harness_residue_untouched(self) -> None:
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        project = new_project()
+        enqueue_atoms(self.service, [NOISE_ROUND], project=project)
+        queued = queued_atoms(self.service, project)
+        self.assertEqual([capture_state(item) for item in queued], [{}])
+
+    def test_a_noise_drop_does_not_block_a_later_capture_of_the_same_fact_or_subject(self) -> None:
+        noise = "Round 3 of the billing_exporter.py review closed with two open findings"
+        later = "billing_exporter.py never runs during business hours of the finance team"
+        project = new_project()
+        enqueue_atoms(self.service, [noise], project=project, chat="chat-1")
+        self.assertEqual(len(closed_for(self.service, project, "noise")), 1, "setup: dropped as noise")
+        enqueue_atoms(self.service, [noise], project=project, chat="chat-2")
+        self.assertEqual(len(closed_for(self.service, project, "noise")), 2, "the same statement is judged again, not held")
+        enqueue_atoms(self.service, [later], project=project, chat="chat-3")
+        self.assertEqual([node.text.endswith(later) for node in live_atoms(self.service, project)], [True])
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        reviewed = new_project()
+        self.service.update_settings({"memory_capture": {"mode": "auto"}})
+        enqueue_atoms(self.service, [noise], project=reviewed, chat="chat-1")
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        enqueue_atoms(self.service, [later], project=reviewed, chat="chat-2")
+        self.assertEqual(len(queued_atoms(self.service, reviewed)), 1, "a card of the same subject reaches review")
+
+    def test_a_noise_drop_does_not_keep_the_same_turn_out_of_review(self) -> None:
+        project = new_project()
+        enqueue_atoms(self.service, [NOISE_ROUND], project=project, chat="chat-1")
+        self.assertEqual(len(closed_for(self.service, project, "noise")), 1, "setup: dropped in auto")
+        self.service.update_settings({"memory_capture": {"mode": "review"}})
+        enqueue_atoms(self.service, [NOISE_ROUND], project=project, chat="chat-1")  # the same turn again
+        self.assertEqual(len(queued_atoms(self.service, project)), 1, "review gets its card")
+        self.assertEqual(len(closed_for(self.service, project, "noise")), 1, "the auto drop stays as it was")
+
     def test_a_low_confidence_drop_does_not_keep_the_same_turn_out_of_review(self) -> None:
         project = new_project()
         enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-1", confidence=0.5)
@@ -2297,6 +2388,9 @@ class CapturePolicyServiceTests(unittest.TestCase):
         if kind == "low_confidence":
             enqueue_atoms(self.service, [RATE_5000], project=project, confidence=0.5)
             return closed_for(self.service, project, "low_confidence")[0]
+        if kind == "noise":
+            enqueue_atoms(self.service, [NOISE_ROUND], project=project)
+            return closed_for(self.service, project, "noise")[0]
         if kind == "duplicate":
             capture_one(self.service, project, RATE_5000, "chat-1")
             enqueue_atoms(self.service, [RATE_5000], project=project, chat="chat-2")
@@ -2308,7 +2402,7 @@ class CapturePolicyServiceTests(unittest.TestCase):
 
     def test_purge_deletes_auto_capture_rows_after_their_window_and_keeps_younger_ones(self) -> None:
         # Windows: dropped atoms 30 days (candidate_rejected_purge_days); written and undone ones 90 (candidate_promoted_purge_days).
-        for kind, window in (("low_confidence", 30), ("duplicate", 30), ("written", 90), ("undone", 90)):
+        for kind, window in (("low_confidence", 30), ("duplicate", 30), ("noise", 30), ("written", 90), ("undone", 90)):
             for age, expected_present in ((window - 10, True), (window + 1, False)):
                 with self.subTest(kind=kind, age_days=age):
                     project = new_project()
@@ -2679,6 +2773,10 @@ QUEUE_PLAN: list[tuple[str, str, str, str, dict[str, Any]]] = [
     ("nosrc", "project_p", "The release checklist requires a signed-off changelog before tagging", "", {}),
     ("held", "project_q", PREFERENCE, "chat-h", {"kind": "user", "node_type": "Preference"}),
     ("beside", "project_q", PREFERENCE.replace("5 short", "7 short"), "chat-b", {"kind": "user", "node_type": "Preference"}),
+    ("noise", "project_p", NOISE_ROUND, "chat-n", {}),
+    ("noise_md", "project_p", dict(NOISE_STATEMENTS)["md_structure"], "chat-m", {}),
+    # The exact repeat in another project: review merges one project's repeats into one card.
+    ("noise_again", "project_q", NOISE_ROUND, "chat-n2", {}),
 ]
 # What each row must end as (the requirement: duplicates and contradictions closed, a changed value replaces the project's
 # own head, the rest is written) and the plan key of the node it points at ("shared" is the global fact project_p owns).
@@ -2689,6 +2787,7 @@ EXPECTED: dict[str, tuple[str, str | None]] = {
     "s1": ("written", None), "s2": ("beside", "s1"),
     "low": ("low_confidence", None), "type": ("type", None), "nosrc": ("missing_source_ref", None),
     "held": ("held", "shared"), "beside": ("beside", "shared"),
+    "noise": ("noise", None), "noise_md": ("noise", None), "noise_again": ("noise", None),
 }
 KEYS = [key for key, *_ in QUEUE_PLAN]
 FACT_FRAGMENTS = ("API rate limit", "Redis", "billing", "key command", "evicts entries", "health checks")

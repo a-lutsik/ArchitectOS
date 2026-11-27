@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any, Iterable, TypeGuard
 
 from .adapters_base import is_local_memory_stub_text
-from .candidate_identity import AUTO_CAPTURE_MODE, candidate_claim_key, candidate_origin_key
-from .capture_noise import split_harness_prompt
+from .candidate_identity import AUTO_CAPTURE_MODE, candidate_claim_key, candidate_origin_key, candidate_statement
+from .capture_noise import split_harness_prompt, statement_noise
 from .chat_memory import (
     collapse_similar_facts,
     evaluate_chat_turn,
@@ -50,7 +50,10 @@ AUTO_CAPTURE_SKIP_REASONS = {
     "conflict": ("conflict",),
     "low_confidence": ("low_confidence",),
     "other": ("type", "missing_source_ref", "stale", "write_failed"),
+    "noise": ("noise",),
 }
+# Capture signals of a statement the person asked to keep: never judged as noise.
+NOISE_EXEMPT_SIGNALS = frozenset({"explicit_save", "marker"})
 
 
 class UndoConflict(ValueError):
@@ -1140,10 +1143,14 @@ class ChatSessionServiceMixin:
     def _auto_capture_outcome(
         self, candidate: dict[str, Any], policy: dict[str, Any], caller_project_id: str | None, *, refresh_duplicates: bool = True
     ) -> dict[str, Any] | None:
-        """Drop the atom without a source turn, below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
+        """Drop the atom without a source turn, of harness or workflow residue, below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
         meta = dict(candidate.get("metadata") or {})
         if not str(candidate.get("source_ref") or "").strip():
             return self._close_auto_capture(candidate, "missing_source_ref", "the atom names no turn it came from")
+        noise = "" if NOISE_EXEMPT_SIGNALS & set(meta.get("capture_signals") or []) else statement_noise(candidate_statement(candidate))
+        if noise:
+            _LOG.info("auto capture candidate=%s project=%s: noise rule %s", candidate.get("id"), candidate.get("project_id"), noise.split(":", 1)[0])
+            return self._close_auto_capture(candidate, "noise", noise)
         confidence = float(candidate.get("confidence") or 0.0)
         threshold = auto_threshold(policy, str(meta.get("kind") or "project"))
         if confidence < threshold:
