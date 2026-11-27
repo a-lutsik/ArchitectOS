@@ -2912,7 +2912,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             "see risk-assessment-2026 for the rollout",
             "the disk-utilization-alerts dashboard",
             "Forbearer abcdefghijklmnopqrstuvwxyz",
-            "rename my_github_pat_abcdefghijklmnop before the release",
+            "the ourgithub_pat_abcdefghijklmnop template",
         ):
             with self.subTest(kept=kept):
                 self.assertEqual(sanitize_text(kept), (kept, False))
@@ -2921,6 +2921,8 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             "key (sk-abcdefghijklmnop)",
             "Bearer abcdefghijklmnopqrstuvwxyz",
             "use github_pat_abcdefghijklmnop",
+            "GH_TOKEN_github_pat_abcdefghijklmnop",
+            "export OPENAI_sk-abcdefghijklmnop",
         ):
             with self.subTest(secret=secret):
                 text, redacted = sanitize_text(secret)

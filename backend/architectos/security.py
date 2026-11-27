@@ -4,12 +4,12 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
-# Token patterns start at a word boundary: a key prefix inside a word ("task-", "risk-") is no key.
+# A token prefix glued to a letter or digit ("task-", "risk-", "forbearer") is part of a word, not a key.
 SECRET_PATTERNS = [
-    ("bearer", re.compile(r"(?i)(authorization\s*[:=]\s*)?\bbearer\s+[a-z0-9._\-]{12,}")),
+    ("bearer", re.compile(r"(?i)(authorization\s*[:=]\s*)?(?<![a-z0-9])bearer\s+[a-z0-9._\-]{12,}")),
     ("assignment", re.compile(r"(?i)(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*['\"]?[^\s'\",;]+")),
-    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}")),
-    ("github_token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}")),
+    ("openai_key", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{12,}")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{12,}")),
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
     ("basic_auth_url", re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")),
 ]
