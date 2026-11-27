@@ -2906,7 +2906,26 @@ class ArchitectOSMemoryTests(unittest.TestCase):
         self.assertTrue(redacted)
         self.assertIn("[REDACTED]", text)
 
-
+    def test_sanitize_text_redacts_only_whole_secret_tokens(self) -> None:
+        for kept in (
+            "<task-notification> arrived for the hook",
+            "see risk-assessment-2026 for the rollout",
+            "the disk-utilization-alerts dashboard",
+            "Forbearer abcdefghijklmnopqrstuvwxyz",
+            "rename my_github_pat_abcdefghijklmnop before the release",
+        ):
+            with self.subTest(kept=kept):
+                self.assertEqual(sanitize_text(kept), (kept, False))
+        for secret in (
+            "OPENAI_API_KEY sk-proj-abcdefghijklmnop",
+            "key (sk-abcdefghijklmnop)",
+            "Bearer abcdefghijklmnopqrstuvwxyz",
+            "use github_pat_abcdefghijklmnop",
+        ):
+            with self.subTest(secret=secret):
+                text, redacted = sanitize_text(secret)
+                self.assertTrue(redacted)
+                self.assertNotIn("abcdefghijklmnop", text)
 
     def test_security_preview_and_storage_redact_sensitive_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
