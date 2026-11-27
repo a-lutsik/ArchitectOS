@@ -206,7 +206,9 @@ class GranolaIngestTests(unittest.TestCase):
             with self.assertLogs("architectos.service", level="INFO") as logs:
                 result = self._ingest(service)
         self.assertEqual(result["count"], 0)
-        self.assertTrue(any("excluded meeting" in line and "participant 'Andrew'" in line for line in logs.output))
+        excluded = [line for line in logs.output if "excluded meeting" in line]
+        self.assertTrue(any("participant rule in unparsed listing" in line for line in excluded))
+        self.assertFalse(any("Andrew" in line for line in excluded))
 
     def test_unparsed_listing_text_without_rule_match_is_kept(self) -> None:
         fake = FakeGranolaMCP(pages={}, recent=[], raw_list="Weekly notes: routing sync with Igor, next steps agreed.")
@@ -315,16 +317,17 @@ class GranolaIngestTests(unittest.TestCase):
         self.assertTrue(any("granola source timeout" in warning for warning in result["warnings"]))
 
     def test_exclusion_log_names_the_meeting_by_id_not_title(self) -> None:
-        fake = FakeGranolaMCP(pages={"": [_meeting_xml("m7", "Salary review with Andrew Wales")]}, recent=[])
+        fake = FakeGranolaMCP(pages={"": [_meeting_xml("m7", "Salary review with Andrew Wales"), _meeting_xml("m8", "Budget call")]}, recent=[])
         with tempfile.TemporaryDirectory() as tmp:
-            service = self._service(tmp, fake, exclude={"participants": ["Andrew"]})
+            service = self._service(tmp, fake, exclude={"participants": ["Andrew"], "keywords": ["Budget"]})
             with self.assertLogs("architectos.service", level="INFO") as logs:
                 self._ingest(service)
             ingest_log = [entry["message"] for entry in service._memory_ingest_state.get("logs") or []]
         excluded = [line for line in logs.output + ingest_log if "excluded meeting" in line]
-        self.assertTrue(excluded)
-        self.assertTrue(all("m7" in line and "participant 'Andrew'" in line for line in excluded))
-        self.assertFalse(any("Salary review" in line or "Wales" in line for line in excluded))
+        self.assertTrue(any("m7" in line and "participant rule in title" in line for line in excluded))
+        self.assertTrue(any("m8" in line and "keyword rule in title" in line for line in excluded))
+        # The matched term is a person's name or a sensitive word: only the rule kind is logged.
+        self.assertFalse(any(term in line for line in excluded for term in ("Salary", "Andrew", "Wales", "Budget")))
 
     def test_meetings_data_without_parsed_meetings_is_a_warning(self) -> None:
         raw = '<meetings_data count="2"><meeting_v2 ref="x1">Sync</meeting_v2><meeting_v2 ref="x2">Plan</meeting_v2></meetings_data>'
@@ -379,7 +382,8 @@ class GranolaIngestTests(unittest.TestCase):
             with self.assertLogs("architectos.service", level="INFO") as logs:
                 result = self._ingest(service)
         self.assertEqual(result["count"], 0)  # both transcripts mention A2A
-        self.assertTrue(any("id=t1" in line and "keyword 'A2A' in transcript" in line for line in logs.output))
+        self.assertTrue(any("id=t1" in line and "keyword rule in transcript" in line for line in logs.output))
+        self.assertFalse(any("excluded meeting" in line and "A2A" in line for line in logs.output))
 
     def test_hanging_transcripts_stay_within_the_source_budget(self) -> None:
         class HangingTranscripts(FakeGranolaMCP):

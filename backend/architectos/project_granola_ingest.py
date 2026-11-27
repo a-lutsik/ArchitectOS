@@ -67,9 +67,8 @@ class ProjectGranolaIngestMixin:
             fallback_meeting = {"title": "Recent Granola meetings"}
             rule = ""
             for kind, key in (("participant", "participants"), ("keyword", "keywords")):
-                found = rules[key].search(fallback) if key in rules else None
-                if found:
-                    rule = f"{kind} '{found.group(0)}' in unparsed listing"
+                if key in rules and rules[key].search(fallback):
+                    rule = f"{kind} rule in unparsed listing"
                     break
             if rule:
                 self._granola_log_exclusion(fallback_meeting, rule)
@@ -277,7 +276,8 @@ class ProjectGranolaIngestMixin:
             for field, text in (("attendees", attendees), ("title", title)):
                 found = participants.search(text)
                 if found:
-                    return f"participant '{found.group(0)}' in {field}"
+                    # The matched term is a person's name: callers log the rule kind and field, never the term.
+                    return f"participant rule in {field}"
         keywords = rules.get("keywords")
         if keywords:
             fields = (
@@ -292,7 +292,7 @@ class ProjectGranolaIngestMixin:
             for field, text in fields:
                 found = keywords.search(text)
                 if found:
-                    return f"keyword '{found.group(0)}' in {field}"
+                    return f"keyword rule in {field}"
         return ""
 
     def _granola_drop_excluded(self, meetings: list[dict[str, Any]], rules: dict[str, Pattern[str]]) -> tuple[list[dict[str, Any]], int]:
