@@ -603,6 +603,21 @@ class DedupIndexTests(unittest.TestCase):
         self._assert_equals_a_build_from_scratch()
         self.assertEqual(self.service.rebuild_memory_dedup_index()["added"], 0)
 
+    def test_a_locked_backfill_batch_reports_locked_and_leaves_the_row_missing(self) -> None:
+        lost = self._add_plain("Кэш", "Используем Redis для кэша сессий")
+        with self.repo._connect() as conn:
+            conn.execute("DELETE FROM memory_dedup_stems WHERE node_id = ?", (lost,))
+            conn.execute("DELETE FROM memory_dedup_index WHERE node_id = ?", (lost,))
+        with mock.patch.object(self.repo, "transaction", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertLogs("backend.architectos.storage_dedup", "WARNING"):
+                result = self.repo.index_missing_dedup_rows()
+            self.assertEqual((result["locked"], result["added"]), (1, 0))
+            with self.assertLogs("backend.architectos.storage_dedup", "WARNING"):
+                rebuilt = self.service.rebuild_memory_dedup_index()
+        # No row is outdated, so only ``locked`` tells a caller the index is still incomplete.
+        self.assertEqual((rebuilt["locked"], rebuilt["remaining"], rebuilt["added"]), (1, 0, 0))
+        self.assertNotIn(lost, self._indexed_ids())
+
     def test_compaction_merges_atoms_only_on_an_equal_template(self) -> None:
         swapped = [
             self._add_atom("The ingestion service calls the dedup gate before the candidate store is updated"),
