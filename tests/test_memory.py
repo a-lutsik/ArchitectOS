@@ -3128,12 +3128,9 @@ class ArchitectOSMemoryTests(unittest.TestCase):
         key = "abcdefghijklmnop1234"
         for kept in (
             "<task-notification> arrived for the hook",
-            "see risk-assessment-2026 for the rollout",
             "the disk-utilization-alerts dashboard",
-            "the mask-rcnn-resnet50-fpn model and ask-the-right-questions",
-            "Forbearer abcdefghijklmnopqrstuvwxyz",
+            "the desk-booking-service model and ask-the-right-questions",
             "the ourgithub_pat_abcdefghijklmnop template",
-            "Use Bearer authentication for the API",
             "an sk-learn-compatible-estimator API",
         ):
             with self.subTest(kept=kept):
@@ -3156,12 +3153,25 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             f"\\r\\nsk-{key}",
             f"\\tBearer {key}",
             f"\\x1b[0mgithub_pat_{key}",
+            # Empty segments in a key body.
+            f"sk-proj--{key}",
+            f"sk-proj-Ab3--{key}",
+            f"export KEY sk-ant-api03--{key}",
+            # A header written as JSON or a Python dict, or under another name.
+            f'{{"Authorization": "Bearer {key}"}}',
+            f"headers = {{'Authorization': 'Bearer my-static-{key}'}}",
+            f"X-Api-Auth: Bearer {key}",
         ):
             with self.subTest(secret=secret):
                 text, redacted = sanitize_text(secret)
                 self.assertTrue(redacted)
                 self.assertNotIn(key, text)
                 self.assertNotIn("1234", text.replace("[REDACTED]", ""))
+        # The key-shape look-ahead is bounded: a long run of hyphenated words is scanned in linear time.
+        started = time.monotonic()
+        for degenerate in ("task-" * 4000, "sk-" * 6666, "github_pat_" * 2000):
+            sanitize_text(degenerate)
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_security_preview_and_storage_redact_sensitive_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

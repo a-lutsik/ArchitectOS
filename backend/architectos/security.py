@@ -4,20 +4,17 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
-# A key body holds a run of 16+ characters with a digit or an inner capital, as random keys do; a hyphenated
-# word after the prefix ("task-notification", "risk-assessment-2026", "Bearer authentication") holds none.
-# No left boundary: a key printed after an escape or an encoding ("\\nsk-…", "%3Dsk-…", ANSI colours) is glued to a letter.
-_KEY_RUN = r"(?=[A-Za-z0-9_]*?(?:[0-9]|[a-z][A-Z]))[A-Za-z0-9_]{16,}"
-_BEARER_TOKEN = r"[A-Za-z0-9._\-]{12,}"
+# A key body holds a digit or a capital, as random keys do; a hyphenated word after the prefix
+# ("task-notification", "disk-utilization-alerts") holds none. No left boundary: a key printed after an
+# escape or an encoding ("\\nsk-…", "%3Dsk-…", ANSI colours) is glued to a letter. The look-ahead is bounded,
+# so a long run of such words is scanned in linear time.
+_KEY_SHAPED_BODY = r"(?=[A-Za-z0-9_\-]{0,200}?[0-9A-Z])[A-Za-z0-9_\-]{12,}"
+_PAT_SHAPED_BODY = r"(?=[A-Za-z0-9_]{0,200}?[0-9A-Z])[A-Za-z0-9_]{12,}"
 SECRET_PATTERNS = [
-    # In an Authorization header any token is a secret; elsewhere only a key-shaped one.
-    ("bearer", re.compile(
-        rf"(?i:authorization\s*[:=]\s*bearer)\s+{_BEARER_TOKEN}"
-        rf"|(?i:bearer)\s+(?=[A-Za-z0-9._\-]*?(?:[0-9]|[a-z][A-Z])){_BEARER_TOKEN}"
-    )),
+    ("bearer", re.compile(r"(?i)(authorization\s*[:=]\s*)?bearer\s+[a-z0-9._\-]{12,}")),
     ("assignment", re.compile(r"(?i)(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*['\"]?[^\s'\",;]+")),
-    ("openai_key", re.compile(rf"sk-(?:[A-Za-z0-9_]+-)*{_KEY_RUN}[A-Za-z0-9_\-]*")),
-    ("github_token", re.compile(rf"github_pat_{_KEY_RUN}")),
+    ("openai_key", re.compile(rf"sk-{_KEY_SHAPED_BODY}")),
+    ("github_token", re.compile(rf"github_pat_{_PAT_SHAPED_BODY}")),
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
     ("basic_auth_url", re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")),
 ]
