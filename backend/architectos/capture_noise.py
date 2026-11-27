@@ -10,10 +10,18 @@ from __future__ import annotations
 
 import re
 
-# Blocks the harness attaches to a prompt; opened at the start of a line, an unclosed one runs to the end.
+# An IDE hook holds at most this much of a prompt until turn end; a longer one loses its tail.
+HOOK_PROMPT_MAX_CHARS = 20000
+_ATTACHED_TAG = r"system-reminder|side-sessions-event"
+# Blocks the harness attaches to a prompt: a line that is one whole block, or an opening tag alone on its
+# line through a closing tag alone on its line. A tag a person writes in a sentence is neither.
 _ATTACHED_BLOCK_RE = re.compile(
-    r"^[ \t]*<(system-reminder|side-sessions-event)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL
+    rf"^[ \t]*<(?P<tag>{_ATTACHED_TAG})\b[^>\n]*>"
+    r"(?:[^\n]*?</(?P=tag)\s*>|[ \t]*\n.*?^[ \t]*</(?P=tag)\s*>)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
+# The opening line of a block the hook's cut left unclosed.
+_OPENING_LINE_RE = re.compile(rf"^[ \t]*<({_ATTACHED_TAG})\b[^>\n]*>[ \t]*$", re.IGNORECASE | re.MULTILINE)
 # A prompt that opens with one of these is machine text as a whole.
 _MACHINE_PROMPT_RE = re.compile(
     r"\s*(?:<(?P<tag>task-notification|agent-message|cross-session-message|scheduled-task)\b"
@@ -26,13 +34,20 @@ _MACHINE_PROMPT_RE = re.compile(
 def split_harness_prompt(text: str) -> tuple[str, list[str]]:
     """The person's words of a prompt and the kinds of harness text cut from it, in order.
 
-    System reminders and side-session events are cut wherever they open a line;
-    a prompt whose rest opens with a notification, a message of another agent or
+    System reminders and side-session events are cut where they stand as blocks of
+    their own lines. An unclosed one is cut to the end only in a prompt the hook cut
+    at ``HOOK_PROMPT_MAX_CHARS``: otherwise the text after it may be the person's.
+    A prompt whose rest opens with a notification, a message of another agent or
     session, or a scheduled task is machine text as a whole (the person's words
     are then ""). Case and leading whitespace do not matter.
     """
-    blocks = [match.group(1).lower() for match in _ATTACHED_BLOCK_RE.finditer(text or "")]
-    human = _ATTACHED_BLOCK_RE.sub("", text or "").strip()
+    blocks = [match.group("tag").lower() for match in _ATTACHED_BLOCK_RE.finditer(text or "")]
+    human = _ATTACHED_BLOCK_RE.sub("", text or "")
+    unclosed = list(_OPENING_LINE_RE.finditer(human)) if len(text or "") >= HOOK_PROMPT_MAX_CHARS else []
+    if unclosed:
+        blocks.append(unclosed[-1].group(1).lower())
+        human = human[:unclosed[-1].start()]
+    human = human.strip()
     machine = _MACHINE_PROMPT_RE.match(human)
     if machine is None:
         return human, blocks

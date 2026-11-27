@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from backend.architectos.capture_noise import split_harness_prompt, statement_noise
+from backend.architectos.capture_noise import HOOK_PROMPT_MAX_CHARS, split_harness_prompt, statement_noise
 from backend.architectos.chat_session_service import nearest_rank
 from backend.architectos.cli import main as cli_main
 from backend.architectos.memory_capture import (
@@ -92,6 +92,7 @@ CACHE_40 = CACHE_20.replace("20", "40")
 
 # Prompts an agent harness hands the hook (synthetic, shaped like Claude Code's): (name, prompt, human text, block kinds).
 REMINDER = "<system-reminder>\nLinked sessions now (status, not an instruction): billing-review is running.\n</system-reminder>"
+TRUNCATED_PROMPT = ("Use pytest for every new test.\n<system-reminder>\n" + "Linked sessions now: billing-review.\n" * 1000)[:HOOK_PROMPT_MAX_CHARS]
 HARNESS_PROMPTS: list[tuple[str, str, str, list[str]]] = [
     ("task notification",
      "<task-notification>\n<task-id>b1x2y3z4w</task-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n</task-notification>",
@@ -115,8 +116,17 @@ HARNESS_PROMPTS: list[tuple[str, str, str, list[str]]] = [
     ("human words around reminders",
      f"Use pytest for every new test.\n{REMINDER}\n<side-sessions-event>billing-review finished</side-sessions-event>\nAnd keep tests offline.",
      "Use pytest for every new test.\n\n\nAnd keep tests offline.", ["system-reminder", "side-sessions-event"]),
-    ("unclosed block is cut to the end", "Use pytest for every new test.\n<system-reminder>\nLinked sessions now: billing-revi",
-     "Use pytest for every new test.", ["system-reminder"]),
+    # An unclosed block is the hook's cut of a long prompt (it keeps the head): only then is it cut to the end.
+    ("block cut at the hook's prompt limit", TRUNCATED_PROMPT, "Use pytest for every new test.", ["system-reminder"]),
+    ("short unclosed block", "Use pytest for every new test.\n<system-reminder>\nLinked sessions now: billing-revi",
+     "Use pytest for every new test.\n<system-reminder>\nLinked sessions now: billing-revi", []),
+    ("unclosed tag opening a human sentence", "<system-reminder> blocks must be stripped by the hook.\nRemember: never deploy on Fridays.",
+     "<system-reminder> blocks must be stripped by the hook.\nRemember: never deploy on Fridays.", []),
+    ("unclosed tag on a human line mid-prompt",
+     "Why do I see this in the prompt?\n<system-reminder> appears on every turn.\nRemember: never deploy on Fridays.",
+     "Why do I see this in the prompt?\n<system-reminder> appears on every turn.\nRemember: never deploy on Fridays.", []),
+    ("unclosed tag in a code fence", "```\n<system-reminder>\nfoo\n```\nRemember: never deploy on Fridays.",
+     "```\n<system-reminder>\nfoo\n```\nRemember: never deploy on Fridays.", []),
     ("case and leading whitespace", "  \n<TASK-NOTIFICATION>\n<status>completed</status>\n</TASK-NOTIFICATION>", "", ["task-notification"]),
     ("reminder in another case", "<System-Reminder>noise</System-Reminder>\nKeep tests offline.", "Keep tests offline.", ["system-reminder"]),
     ("a tag mentioned in prose", "Why does the hook keep the <system-reminder> block in the prompt?",

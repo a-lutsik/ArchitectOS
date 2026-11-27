@@ -959,7 +959,7 @@ class ChatSessionServiceMixin:
         user = str(user_text or "").strip()
         assistant = str(assistant_text or "").strip()
         # Only the person's words are mined; harness text (reminders, notifications) never is.
-        human, harness_blocks = split_harness_prompt(user)
+        human, harness_blocks = split_harness_prompt(str(user_text or ""))
         if hook:
             packed = self.hook_context(
                 user or assistant, project_id=actual_project_id, scope=scope, limit=limit,

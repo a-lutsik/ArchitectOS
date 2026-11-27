@@ -41,6 +41,7 @@ if fcntl is None:
     else:
         msvcrt = _msvcrt
 
+from .capture_noise import HOOK_PROMPT_MAX_CHARS
 from .paths import is_frozen, resolve_project_root
 from .usage import estimate_tokens_from_text
 
@@ -154,8 +155,6 @@ _CAPTURE_TIMEOUT = 5.0
 _SESSION_DIR = "hook_sessions"
 _SESSION_TTL_S = 3 * 24 * 3600.0
 _STABLE_EVERY_TURNS = 20
-# The question waits in the session file until turn end captures it with the answer.
-_PENDING_PROMPT_MAX_CHARS = 20000
 
 # Which client events we register, and the timeout each one gets.
 _REGISTRATIONS: dict[str, tuple[tuple[str, str, int], ...]] = {
@@ -586,7 +585,7 @@ class HookSession:
         pending = self.state.setdefault("pending", {})
         project_id = self.project_for(cwd)
         orphan = str(pending.get(project_id) or "")
-        pending[project_id] = text[:_PENDING_PROMPT_MAX_CHARS]
+        pending[project_id] = text[:HOOK_PROMPT_MAX_CHARS]
         return orphan
 
     def take_prompt(self, cwd: str) -> str:

@@ -2293,6 +2293,17 @@ class HookCaptureTests(unittest.TestCase):
         self.assertTrue(texts)
         self.assertTrue(all("QuartzDeployGate" in text and "QuartzReview" not in text for text in texts), texts)
 
+    def test_a_prompt_the_hook_cut_inside_a_reminder_keeps_the_person_s_words(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = ArchitectOSService(root)
+            reminder = "<system-reminder>\n" + "Linked sessions now: QuartzReview is running.\n" * 1000 + "</system-reminder>"
+            self._turn_offline(root, f"Remember: QuartzDeployGate must approve every release from main.\n{reminder}", "Noted.")
+            service.drain_hook_spool()
+            texts = [item["text"] for item in service.repository.list_memory_candidates("architectos", None, 500)]
+        self.assertTrue(texts)
+        self.assertTrue(all("QuartzDeployGate" in text and "QuartzReview" not in text for text in texts), texts)
+
     def test_blank_text_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
