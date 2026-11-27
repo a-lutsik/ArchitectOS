@@ -22,11 +22,14 @@ _ATTACHED_BLOCK_RE = re.compile(
 )
 # The opening line of a block the hook's cut left unclosed.
 _OPENING_LINE_RE = re.compile(rf"^[ \t]*<({_ATTACHED_TAG})\b[^>\n]*>[ \t]*$", re.IGNORECASE | re.MULTILINE)
-# A prompt that opens with one of these is machine text as a whole.
+# A prompt that opens with one of these, in the exact form the harness emits, is machine text as a whole.
+# The same words in a person's sentence ("<task-notification> blocks should …") are not.
 _MACHINE_PROMPT_RE = re.compile(
-    r"\s*(?:<(?P<tag>task-notification|agent-message|cross-session-message|scheduled-task)\b"
-    r"|(?P<notification>\[SYSTEM NOTIFICATION\b)"
-    r"|(?P<session>Another Claude session sent a message\b))",
+    r"\s*(?:<(?P<tag>task-notification)>[ \t]*(?:\n|<)"
+    r"|<(?P<message>agent-message|cross-session-message)\s+from="
+    r"|<(?P<task>scheduled-task)\s+name="
+    r"|(?P<notification>\[SYSTEM NOTIFICATION - NOT USER INPUT\])"
+    r"|(?P<session>Another Claude session sent a message:\s*<(?:agent-message|cross-session-message)\b))",
     re.IGNORECASE,
 )
 
@@ -51,12 +54,8 @@ def split_harness_prompt(text: str) -> tuple[str, list[str]]:
     machine = _MACHINE_PROMPT_RE.match(human)
     if machine is None:
         return human, blocks
-    if machine.group("tag"):
-        kind = machine.group("tag").lower()
-    elif machine.group("notification"):
-        kind = "system-notification"
-    else:
-        kind = "session-message"
+    name = str(machine.lastgroup)
+    kind = {"notification": "system-notification", "session": "session-message"}.get(name) or machine.group(name).lower()
     return "", [*blocks, kind]
 
 

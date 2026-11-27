@@ -522,11 +522,15 @@ Code, пишет сам харнесс: уведомления о задачах
 
 1. **Ход** (`capture_noise.split_harness_prompt`, вызывается в
    `capture_memory_turn` до любой обработки текста). Блоки `<system-reminder>` и
-   `<side-sessions-event>`, открытые с начала строки, вырезаются (незакрытый — до
-   конца текста). Если остаток начинается с `<task-notification`,
-   `<agent-message`, `<cross-session-message`, `<scheduled-task`,
-   `[SYSTEM NOTIFICATION` или `Another Claude session sent a message`, весь
-   промпт машинный. Ход без слов человека ничего не захватывает (`kept=false`,
+   `<side-sessions-event>` вырезаются, когда стоят на своих строках: строка
+   целиком из блока или открывающий тег один на строке до закрывающего тега
+   одного на строке. Незакрытый блок режется до конца только в промпте, который
+   хук обрезал по `HOOK_PROMPT_MAX_CHARS`. Если остаток начинается с машинного
+   префикса в точной форме харнесса — `<task-notification>` с переводом строки
+   или вложенным тегом, `<agent-message from=`, `<cross-session-message from=`,
+   `<scheduled-task name=`, `[SYSTEM NOTIFICATION - NOT USER INPUT]`,
+   `Another Claude session sent a message:` с блоком сообщения после него, — весь
+   промпт машинный. Те же слова в начале фразы человека машинными не считаются. Ход без слов человека ничего не захватывает (`kept=false`,
    `reason = harness_turn`): экстрактор не вызывается, ответ ассистента тоже не
    разбирается. Правила запланированной задачи живут в её `SKILL.md` и в память не
    попадают. Иначе экстракторы получают только слова человека; `source_ref` хода
