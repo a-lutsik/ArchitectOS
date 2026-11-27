@@ -54,9 +54,9 @@ _FACT_LINE_PATTERNS = (
 
 _DURABLE_RE = [re.compile(pattern, re.I) for pattern in _DURABLE_PATTERNS]
 _WHITESPACE_RE = re.compile(r"\s+")
-# Markers opening a list item ("1.", "1)", "-", "•", "*", "#", ">", "[x]", "[ ]", "(1)") are no words:
-# they are dropped from an atom statement, "1. X" and "X" are one statement.
-_LIST_MARKER_RE = re.compile(r"(?:\d+[.)]|[-‐‑‒–—―•*#>]|\[[ x]?\]|\(\d+\))\s+", re.IGNORECASE)
+# The markers of a list item a stored statement may lose. Not ">" or "#", which also open content ("> 100 ms");
+# the dedup gate drops more of them, but only to compare two statements (memory_dedup._LIST_MARKER_RE).
+_ITEM_MARKER_RE = re.compile(r"(?:[-•*]|\d+[.)])\s+")
 
 # Path-like or symbol-like anchors used as fact subjects for revision detection.
 _FACT_SUBJECT_PATH_RE = re.compile(
@@ -163,11 +163,15 @@ def chat_turn_score(user_text: str, assistant_text: str) -> float:
     return max(0.0, min(1.0, score))
 
 
-def strip_list_markers(statement: str) -> str:
-    """The statement without the list markers that open it (formatting, not words)."""
-    while marker := _LIST_MARKER_RE.match(statement):
-        statement = statement[marker.end():]
-    return statement
+def strip_item_marker(statement: str) -> str:
+    """A stored statement without the list item marker ("- ", "• ", "* ", "1. ", "1) ") that opens it.
+
+    Only before a capitalized word that starts the statement: in "* is never allowed",
+    "* * * * * is the cron" or "- 5 is the maximum" the symbol is content and stays.
+    """
+    marker = _ITEM_MARKER_RE.match(statement)
+    rest = statement[marker.end():] if marker else ""
+    return rest if rest[:1].isupper() else statement
 
 
 def extract_durable_facts(user_text: str, assistant_text: str, *, limit: int = 6) -> list[dict[str, str]]:
@@ -176,7 +180,7 @@ def extract_durable_facts(user_text: str, assistant_text: str, *, limit: int = 6
     seen: set[str] = set()
 
     def add(text: str, fact_type: str, source: str) -> None:
-        cleaned = _WHITESPACE_RE.sub(" ", strip_list_markers(str(text or "").strip()))
+        cleaned = _WHITESPACE_RE.sub(" ", strip_item_marker(str(text or "").strip()))
         if len(cleaned) < 18:
             return
         key = cleaned.lower()
@@ -381,7 +385,7 @@ def evaluate_chat_turn(user_text: str, assistant_text: str, *, mode: str = DEFAU
         if not facts:
             facts = extract_durable_facts(user, assistant) or [{
                 "type": classify_fact_type(user),
-                "text": strip_list_markers(user)[:400],
+                "text": strip_item_marker(user)[:400],
                 "source": "user_statement",
             }]
         return ChatMemoryVerdict(True, "strict_keep", mode, score=score, facts=facts)
