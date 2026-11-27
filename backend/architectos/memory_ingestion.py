@@ -344,12 +344,9 @@ class MemoryIngestionEngine:
         # Enrichment depends only on the candidate, so doing it up front changes
         # nothing and gives the token frequencies the reference index ranks by.
         batch = [self._enrich_candidate(candidate) for candidate in candidates]
-        frequency: Counter[str] = Counter()
-        for reference in references:
-            frequency.update(set(reference.get("tokens") or ()))
-        for enriched in batch:
-            frequency.update(set(enriched["metadata"].get("tokens") or ()))
-        index = _ReferenceIndex(references, frequency)
+        # Built by the first candidate that reaches the dedup rules: auto capture
+        # prepares one atom per call, and an auto atom skips them all.
+        index: _ReferenceIndex | None = None
         decided_hashes: dict[str, tuple[str, str]] = {}
         started = time.monotonic()
         decided_origins, pending_by_origin, live_by_origin = self._origin_indexes(project_id, decided_hashes)
@@ -375,6 +372,8 @@ class MemoryIngestionEngine:
                 if limit > 0 and len(prepared) >= limit:
                     break
                 continue
+            if index is None:
+                index = self._reference_index(references, batch)
             if origin_key:
                 revision_hit = self._classify_origin_revision(enriched, origin_key, live_by_origin, decided_hashes)
                 if revision_hit is False:
@@ -444,9 +443,19 @@ class MemoryIngestionEngine:
         _LOG.info(
             "prepare_candidates project=%s batch=%d: prepared=%d duplicates=%d skipped_reviewed=%d references=%d similarity_evaluations=%d in %.3fs",
             project_id, len(candidates), len(prepared), sum(1 for item in prepared if item["metadata"].get("duplicate")),
-            skipped_reviewed, len(references), index.evaluations, time.monotonic() - run_started,
+            skipped_reviewed, len(references), index.evaluations if index else 0, time.monotonic() - run_started,
         )
         return prepared
+
+    @staticmethod
+    def _reference_index(references: list[dict[str, Any]], batch: list[dict[str, Any]]) -> _ReferenceIndex:
+        """Index of ``references`` ranking tokens by their frequency over the references and the whole batch."""
+        frequency: Counter[str] = Counter()
+        for reference in references:
+            frequency.update(set(reference.get("tokens") or ()))
+        for enriched in batch:
+            frequency.update(set(enriched["metadata"].get("tokens") or ()))
+        return _ReferenceIndex(references, frequency)
 
     def chat_ids_with_keeper(self, project_id: str) -> set[str]:
         """Chat threads already owned by session-keeper (or promoted chat memory)."""

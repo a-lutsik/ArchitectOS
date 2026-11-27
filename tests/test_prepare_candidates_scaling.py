@@ -10,8 +10,9 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+from unittest import mock
 
-from backend.architectos.memory_ingestion import FINGERPRINT_VERSION, MemoryIngestionEngine
+from backend.architectos.memory_ingestion import FINGERPRINT_VERSION, MemoryIngestionEngine, _ReferenceIndex
 from backend.architectos.models import MemoryNode
 from backend.architectos.storage_candidates import CandidateStatusChanged
 
@@ -416,6 +417,21 @@ class PrepareCandidatesScalingTests(unittest.TestCase):
         self.assertGreater(len(prepared), 15000)
         # Linear scanning took minutes here; the index keeps it to seconds.
         self.assertLess(elapsed, 30.0)
+
+    def test_auto_captured_atom_builds_no_reference_index(self) -> None:
+        # Auto capture prepares one fact at a time, and an auto atom skips every rule the index serves.
+        nodes, stored, _ = _synthetic_batch(2026, 2000)
+        statement = "Deploys run only from the release branch."
+        atom = {
+            "id": "atom-1", "project_id": PROJECT, "source_type": "mcp", "source_ref": "turn-1",
+            "label": "MCP fact: deploys", "type": "Constraint", "scope": "project", "text": statement,
+            "metadata": {"template": "mcp_turn_atom", "fact_key": statement, "capture_mode": "auto"},
+        }
+        engine = MemoryIngestionEngine(_FakeRepository(nodes, stored))  # type: ignore[arg-type]
+        with mock.patch("backend.architectos.memory_ingestion._ReferenceIndex", wraps=_ReferenceIndex) as index:
+            prepared = engine.prepare_candidates(PROJECT, [atom], 1)
+        index.assert_not_called()
+        self.assertEqual([item["id"] for item in prepared], ["atom-1"])
 
 
 if __name__ == "__main__":
