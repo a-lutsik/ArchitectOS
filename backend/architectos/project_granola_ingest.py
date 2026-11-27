@@ -441,7 +441,8 @@ class ProjectGranolaIngestMixin:
         return sum(len(chunk) for chunk in chunks if chunk)
 
     def _granola_meeting_candidate(self, project_id: str, meeting: dict[str, Any], index: int) -> dict[str, Any] | None:
-        meeting_id = self._granola_meeting_id(meeting) or f"meeting-{index}"
+        # A meeting without an id has none: its listing position only keys its review card.
+        meeting_id = self._granola_meeting_id(meeting)
         title = self._first_granola_value(meeting, ["title", "name", "summary_title"], max_len=300) or f"Granola meeting {index + 1}"
         started_at = self._first_granola_value(meeting, ["start_time", "started_at", "created_at", "date", "updated_at"], max_len=120)
         attendees = self._granola_joined_value(meeting.get("attendees") or meeting.get("participants") or meeting.get("people") or meeting.get("known_participants"))
@@ -478,7 +479,7 @@ class ProjectGranolaIngestMixin:
         richness = self._granola_meeting_body_richness(meeting) + min(len(transcript), 800)
         confidence = 0.86 if richness >= 400 else 0.74 if richness >= 180 else 0.58
         return {
-            "id": stable_id("candidate", project_id, "granola", meeting_id),
+            "id": stable_id("candidate", project_id, "granola", meeting_id or f"meeting-{index}"),
             "project_id": project_id,
             "source_type": "granola",
             "source_ref": source_ref,

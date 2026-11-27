@@ -453,6 +453,23 @@ class GranolaIngestTests(unittest.TestCase):
         self.assertEqual([meeting_id for meeting_id, _, _ in nodes], sorted(self.WEEKLY_DETAILS))
         self.assertIn(collapsed[0], nodes)  # the meeting it held keeps its node, id and content
 
+    def test_direct_ingest_of_meetings_without_ids_keeps_one_node_per_title(self) -> None:
+        def meeting(title: str, note: str) -> str:
+            return f'<meeting title="{title}" date="Oct 1, 2026"><known_participants>Kate</known_participants><summary>{note}</summary></meeting>'
+
+        ledger = meeting("Ledger migration", self.WEEKLY_DETAILS["m1"])
+        palette = meeting("Dashboard palette", self.WEEKLY_DETAILS["m2"])
+        fake = FakeGranolaMCP(pages={"": [ledger, palette]}, recent=[])
+        payload = {"project_id": "architectos", "sources": ["granola"], "limit": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._service(tmp, fake)
+            service.ingest_memory(payload)
+            # A meeting listed on top shifts every position; a position is not the meeting's id.
+            fake.pages = {"": [meeting("Hiring plan", self.WEEKLY_DETAILS["m3"]), ledger, palette]}
+            service.ingest_memory(payload)
+            labels = sorted(node.label for node in service.repository.list_nodes() if node.label.startswith("Granola: ") and node.status == "active")
+        self.assertEqual(labels, ["Granola: Dashboard palette", "Granola: Hiring plan", "Granola: Ledger migration"])
+
 
 if __name__ == "__main__":
     unittest.main()
