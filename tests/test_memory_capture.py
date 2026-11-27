@@ -2964,6 +2964,19 @@ class CaptureQueueReprocessTests(unittest.TestCase):
         self.assertEqual(plan_view(self._reprocess(dry_run=True)), plan_view(result))
         self.assertEqual(db_dump(self.service), before)
 
+    def test_the_plan_says_why_a_row_was_dropped_and_names_the_noise_rule(self) -> None:
+        plan = self._reprocess()
+        by_key = dict(zip(KEYS, plan["items"], strict=True))
+        rules = {"noise": "round_n", "noise_md": "md_structure", "noise_again": "round_n"}
+        self.assertEqual({key: by_key[key]["reason"].split(":", 1)[0] for key in rules}, rules)
+        self.assertNotIn("reason", by_key["v1"], "a written row has no reason to give")
+        applied = dict(zip(KEYS, self._reprocess(dry_run=False)["items"], strict=True))
+        rows = self._rows()
+        for key in ("low", "type", "nosrc", "r2", *rules):
+            with self.subTest(key=key):
+                self.assertTrue(capture_state(rows[key])["reason"])
+                self.assertEqual((by_key[key]["reason"], applied[key]["reason"]), (capture_state(rows[key])["reason"],) * 2)
+
     def test_the_plan_is_what_apply_then_does_on_the_same_data(self) -> None:
         plan = self._reprocess()
         applied = self._reprocess(dry_run=False)
