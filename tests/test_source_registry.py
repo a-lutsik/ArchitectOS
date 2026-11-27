@@ -30,6 +30,7 @@ class SourceRegistryIngestTests(unittest.TestCase):
                 "project_id": project["id"],
                 "sources": [docs["id"], adr["id"]],
                 "limit": 0,
+                "ingest_mode": "candidates",
             })
             labels = {item.get("metadata", {}).get("source_name") or item.get("source_type") for item in result["candidates"]}
             kinds = {item.get("source_type") or item.get("metadata", {}).get("source_kind") for item in result["candidates"]}

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from collections.abc import Callable
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -70,8 +71,13 @@ class ArchitectOSHandler(SimpleHTTPRequestHandler):
             return True
         token = self.headers.get("X-ArchitectOS-Token") or ""
         if not hmac.compare_digest(token, self.get_service().auth_token):
+            # Cross-site pages cannot attach this custom header (it needs a CORS preflight the server does not answer,
+            # and the Origin check runs first), so a non-empty wrong token comes from an ArchitectOS page of a previous run.
+            if token:
+                self.get_service().stale_client_seen_at = time.monotonic()
             self._json({"error": "forbidden"}, HTTPStatus.FORBIDDEN)
             return False
+        self.get_service().last_client_seen_at = time.monotonic()
         return True
 
     def _serve_index(self) -> None:

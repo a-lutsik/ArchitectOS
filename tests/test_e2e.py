@@ -73,6 +73,25 @@ class ArchitectOSE2ETests(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
+    def test_client_seen_is_recorded_only_for_requests_with_the_valid_token(self) -> None:
+        def forbidden_health_request(headers: dict[str, str]) -> None:
+            request = urllib.request.Request(f"{self.base_url}/api/health", headers=headers)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=10)
+            self.assertEqual(caught.exception.code, 403)
+            caught.exception.close()
+
+        self.assertIsNone(self.service.last_client_seen_at)
+        self.assertIsNone(self.service.stale_client_seen_at)
+        forbidden_health_request({})
+        self.assertIsNone(self.service.last_client_seen_at)
+        self.assertIsNone(self.service.stale_client_seen_at)
+        forbidden_health_request({"X-ArchitectOS-Token": "stale-token"})
+        self.assertIsNone(self.service.last_client_seen_at)
+        self.assertIsInstance(self.service.stale_client_seen_at, float)
+        self.request_json("GET", "/api/health")
+        self.assertIsInstance(self.service.last_client_seen_at, float)
+
     def test_validation_error_returns_400(self) -> None:
         # create_project requires at least a name or a root_path.
         status, body = self.request_error("POST", "/api/projects", {})

@@ -7,10 +7,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 import webbrowser
 from http.server import ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .config import DEFAULT_HOST, DEFAULT_PORT
@@ -19,6 +21,9 @@ from .paths import resolve_project_root
 from .server import ArchitectOSHandler
 
 DEFAULT_PORT_ATTEMPTS = 20
+WINDOW_RECONNECT_GRACE_SECONDS = 8.0
+WINDOW_RELOAD_TIMEOUT_SECONDS = 45.0
+WINDOW_RECONNECT_POLL_SECONDS = 0.5
 PROJECT_ROOT = resolve_project_root()
 RUNTIME_STATE_PATH = PROJECT_ROOT / "data" / "architectos.runtime.json"
 APP_BROWSER_NAMES = (
@@ -69,7 +74,19 @@ def find_available_port(host: str, preferred_port: int, attempts: int = DEFAULT_
     raise RuntimeError(f"no available port found from {preferred_port} to {preferred_port + attempts - 1}")
 
 
+def macos_app_bundle(executable: str) -> PurePosixPath | None:
+    if sys.platform != "darwin":
+        return None
+    return next((parent for parent in PurePosixPath(executable).parents if parent.suffix == ".app"), None)
+
+
 def build_app_window_command(executable: str, url: str) -> list[str]:
+    app_bundle = macos_app_bundle(executable)
+    if app_bundle is not None:
+        # Start the browser through LaunchServices, like a Dock click: launchd becomes its parent, so stopping
+        # this server (launchd kills the job's process group) never closes the user's browser. "-n" makes an
+        # already running browser receive --app instead of dropping the arguments.
+        return ["/usr/bin/open", "-n", "-a", str(app_bundle), "--args", f"--app={url}"]
     return [executable, f"--app={url}"]
 
 
@@ -112,8 +129,56 @@ def open_app_window(url: str) -> dict[str, Any]:
         return fallback
 
     command = build_app_window_command(executable, url)
-    subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Own session and process group: the browser started here may become the user's main browser process
+    # and must outlive restarts of this server.
+    subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return {"mode": "app-window", "status": "ok", "executable": executable}
+
+
+def open_window_unless_reconnected(service: Any, url: str, app_window: bool) -> dict[str, Any] | None:
+    """Open the UI unless a window left open by the previous run already reconnected to this server."""
+    if service.last_client_seen_at is not None:
+        print("[launcher] a window from the previous run reconnected; not opening another one", flush=True)
+        return None
+    launch = open_app_window(url) if app_window else open_default_browser(url)
+    if launch["mode"] == "app-window":
+        print("Opened ArchitectOS in an app window.", flush=True)
+    elif launch["status"] == "fallback":
+        print(launch["message"], flush=True)
+    return launch
+
+
+def wait_for_previous_window(service: Any, url: str, app_window: bool, started_at: float) -> dict[str, Any] | None:
+    """Open the UI unless a window of the previous run comes back to this server.
+
+    An old window first polls with its stale token (alive, reloading), then after the reload with the new one (back).
+    Only the second proves that no new window is needed, so a stale contact only extends the wait from the grace
+    period up to the reload timeout.
+    """
+    stale_reported = False
+    while True:
+        stale_seen_at = service.stale_client_seen_at
+        if stale_seen_at is not None and not stale_reported:
+            stale_reported = True
+            print(
+                f"[launcher] previous window answered with its old token after {stale_seen_at - started_at:.1f}s; "
+                "waiting for it to reload",
+                flush=True,
+            )
+        valid_seen_at = service.last_client_seen_at
+        if valid_seen_at is not None:
+            print(
+                f"[launcher] previous window reloaded after {valid_seen_at - started_at:.1f}s; "
+                "not opening another one",
+                flush=True,
+            )
+            return None
+        elapsed = time.monotonic() - started_at
+        deadline = WINDOW_RELOAD_TIMEOUT_SECONDS if stale_seen_at is not None else WINDOW_RECONNECT_GRACE_SECONDS
+        if elapsed >= deadline:
+            print(f"[launcher] no previous window came back within {elapsed:.0f}s; opening a new one", flush=True)
+            return open_window_unless_reconnected(service, url, app_window)
+        time.sleep(WINDOW_RECONNECT_POLL_SECONDS)
 
 
 def runtime_state_path(project_root: Path = PROJECT_ROOT) -> Path:
@@ -247,6 +312,9 @@ def serve(
     launch_mode = "none"
     if open_browser:
         launch_mode = "app-window" if app_window else "browser"
+    # The single-instance guard has returned for a live instance, so any state left here is from a previous run
+    # that did not shut down cleanly (killed or restarted); its window may still be open.
+    previous_state = read_runtime_state(PROJECT_ROOT)
     write_runtime_state(
         PROJECT_ROOT,
         {
@@ -269,11 +337,20 @@ def serve(
 
     if open_browser:
         launch_url = f"{url}/?v={os.getpid()}" if app_window else url
-        launch = open_app_window(launch_url) if app_window else open_default_browser(launch_url)
-        if launch["mode"] == "app-window":
-            print("Opened ArchitectOS in an app window.")
-        elif launch["status"] == "fallback":
-            print(launch["message"])
+        if previous_state is not None:
+            print(
+                f"[launcher] previous run did not shut down cleanly; "
+                f"waiting up to {WINDOW_RELOAD_TIMEOUT_SECONDS:g}s for its window to reconnect",
+                flush=True,
+            )
+            reconnect_waiter = threading.Thread(
+                target=wait_for_previous_window,
+                args=(ArchitectOSHandler.get_service(), launch_url, app_window, time.monotonic()),
+                daemon=True,
+            )
+            reconnect_waiter.start()
+        else:
+            open_window_unless_reconnected(ArchitectOSHandler.get_service(), launch_url, app_window)
 
     try:
         server.serve_forever()

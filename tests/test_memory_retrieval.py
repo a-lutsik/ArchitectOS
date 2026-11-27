@@ -1263,7 +1263,7 @@ class MemoryAsyncIndexingTests(unittest.TestCase):
             })
             chat_id = result["chat"]["id"]
             service.finalize_chat_session(chat_id, force=True, trigger="manual")
-            ingested = service.ingest_memory({"project_id": "architectos", "sources": ["chat"], "limit": 10})
+            ingested = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["chat"], "limit": 10})
             dumps = [
                 item for item in ingested["candidates"]
                 if str((item.get("metadata") or {}).get("template") or "") == "chat"
@@ -1288,7 +1288,7 @@ class MemoryAsyncIndexingTests(unittest.TestCase):
                 "favorite": False,
                 "created_at": "now",
             })
-            first = service.ingest_memory({"project_id": "architectos", "sources": ["chat"], "limit": 10})
+            first = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["chat"], "limit": 10})
             dumps = [item for item in first["candidates"] if item.get("source_type") == "chat"]
             self.assertEqual(len(dumps), 1)
             dump_id = dumps[0]["id"]
@@ -1304,7 +1304,7 @@ class MemoryAsyncIndexingTests(unittest.TestCase):
                 "favorite": False,
                 "created_at": "now",
             })
-            second = service.ingest_memory({"project_id": "architectos", "sources": ["chat"], "limit": 10})
+            second = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["chat"], "limit": 10})
             dumps = [item for item in second["candidates"] if item.get("source_type") == "chat"]
             self.assertEqual(len(dumps), 1)
             self.assertEqual(dumps[0]["id"], dump_id)
@@ -1324,7 +1324,7 @@ class MemoryAsyncIndexingTests(unittest.TestCase):
                 "provider_id": "local-memory",
             })
             chat_id = posted["chat"]["id"]
-            ingested = service.ingest_memory({"project_id": "architectos", "sources": ["chat"], "limit": 10})
+            ingested = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["chat"], "limit": 10})
             self.assertTrue(any(str((item.get("metadata") or {}).get("template") or "") == "chat" for item in ingested["candidates"]))
             service.finalize_chat_session(chat_id, force=True, trigger="manual")
             pending = service.list_memory_candidates("architectos")["candidates"]

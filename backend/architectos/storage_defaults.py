@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
+
+from .source_registry import TEMPLATE_SOURCE_TIMEOUTS
 
 _LOG = logging.getLogger("architectos.storage")
 
@@ -71,35 +73,164 @@ def _migration_006_candidate_fingerprint_v3(repository: Any, conn: sqlite3.Conne
     _refresh_candidate_fingerprints(conn)
 
 
+def _migration_007_candidate_fingerprint_v4(repository: Any, conn: sqlite3.Connection) -> None:
+    """Re-stamp candidates whose tokens still hold scan-template wording.
+
+    v3 token samples of a code file without structure were four template words
+    and the path, so every pending stub scored exactly the duplicate threshold
+    against every other one and the duplicate refresh compared all pairs.
+    """
+    _refresh_candidate_fingerprints(conn)
+
+
+def _migration_008_stale_duplicate_flags(repository: Any, conn: sqlite3.Connection) -> None:
+    """Drop pending duplicate badges that rested on similarity of v3 tokens.
+
+    The refresh unions every stored ``duplicate_of``, so a badge v3 tokens put
+    between two different files would rebuild their cluster. Re-stamps first: a
+    process still running the old module may have written v3 rows after step 7.
+    """
+    _refresh_candidate_fingerprints(conn)
+    _clear_stale_duplicate_flags(conn)
+
+
+def _migration_009_candidate_fingerprint_v5(repository: Any, conn: sqlite3.Connection) -> None:
+    """Re-stamp stubs early v4 builds fingerprinted by their content hash.
+
+    Their rows already say version 4, so no reader recomputes them, and a scan
+    node (which carries no hash) never matched them exactly again. Badges those
+    fingerprints produced are dropped as in step 8, as are those of v3 rows an
+    old process wrote after step 8.
+    """
+    _refresh_candidate_fingerprints(conn)
+    _clear_stale_duplicate_flags(conn)
+
+
+def _migration_010_drop_template_source_timeouts(repository: Any, conn: sqlite3.Connection) -> None:
+    """Remove ``config.timeouts`` that only hold the old seeded template; values a user set stay."""
+    dropped = 0
+    for source_id, payload in conn.execute("SELECT id, payload FROM sources").fetchall():
+        try:
+            data = json.loads(payload or "{}")
+        except json.JSONDecodeError:
+            continue
+        config = data.get("config") if isinstance(data, dict) else None
+        if not isinstance(config, dict) or config.get("timeouts") not in TEMPLATE_SOURCE_TIMEOUTS:
+            continue
+        config.pop("timeouts")
+        conn.execute("UPDATE sources SET payload = ? WHERE id = ?", (json.dumps(data, sort_keys=True), source_id))
+        dropped += 1
+    if dropped:
+        _LOG.info("migration 10: dropped template timeouts from %d source(s)", dropped)
+
+
+# Candidate payloads held in memory at once by a migration pass; some carry
+# 12 KB of source text, so loading the whole table cost hundreds of MB.
+_MIGRATION_PAGE_ROWS = 500
+
+
+def _candidate_payload_pages(conn: sqlite3.Connection, where: str = "1") -> Iterator[list[tuple[str, dict[str, Any]]]]:
+    """Parsed candidate payloads, a page of rows at a time.
+
+    Rows whose payload is not a JSON object with a metadata object are skipped,
+    as the migrations always tolerated them. Pages by rowid, which an UPDATE of
+    the payload does not move, so the caller may write between pages.
+    """
+    last_rowid = 0
+    while True:
+        rows = conn.execute(
+            f"SELECT rowid, id, payload FROM memory_candidates WHERE rowid > ? AND ({where}) ORDER BY rowid LIMIT ?",
+            (last_rowid, _MIGRATION_PAGE_ROWS),
+        ).fetchall()
+        if not rows:
+            return
+        last_rowid = int(rows[-1]["rowid"])
+        page: list[tuple[str, dict[str, Any]]] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("metadata"), dict):
+                page.append((str(row["id"]), payload))
+        yield page
+
+
+def _rewrite_candidate_payloads(conn: sqlite3.Connection, rewrite: Callable[[dict[str, Any]], bool], where: str = "1") -> int:
+    """Apply ``rewrite`` (True = changed) to candidate payloads page by page; returns rows written.
+
+    All pages are written in the caller's transaction.
+    """
+    written = 0
+    for page in _candidate_payload_pages(conn, where):
+        updates = [(json.dumps(payload, sort_keys=True), candidate_id) for candidate_id, payload in page if rewrite(payload)]
+        if updates:
+            # updated_at stays untouched: this repairs derived data, it is not an
+            # edit to the candidate, and the review queue orders by that column.
+            conn.executemany("UPDATE memory_candidates SET payload = ? WHERE id = ?", updates)
+            written += len(updates)
+    return written
+
+
 def _refresh_candidate_fingerprints(conn: sqlite3.Connection) -> None:
     """Rewrite fingerprint + token sample of every candidate below the current version."""
     # Imported here, not at module scope: memory_ingestion imports storage,
     # which imports this module.
     from .memory_ingestion import FINGERPRINT_VERSION, candidate_fingerprint, candidate_tokens
 
-    updates: list[tuple[str, str]] = []
-    for row in conn.execute("SELECT id, payload FROM memory_candidates").fetchall():
-        try:
-            payload = json.loads(row["payload"])
-        except (TypeError, ValueError):
-            continue
-        metadata = payload.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
+    def restamp(payload: dict[str, Any]) -> bool:
+        metadata = payload["metadata"]
         if int(metadata.get("fingerprint_version") or 0) >= FINGERPRINT_VERSION:
-            continue
+            return False
         label = str(payload.get("label") or "")
         text = str(payload.get("text") or "")
         metadata["fingerprint"] = candidate_fingerprint(label, text, metadata)
         metadata["tokens"] = candidate_tokens(label, text, metadata)
         metadata["fingerprint_version"] = FINGERPRINT_VERSION
-        updates.append((json.dumps(payload, sort_keys=True), str(row["id"])))
-    if not updates:
-        return
-    # updated_at stays untouched: this repairs a derived index, it is not an
-    # edit to the candidate, and the review queue orders by that column.
-    conn.executemany("UPDATE memory_candidates SET payload = ? WHERE id = ?", updates)
-    _LOG.info("candidate fingerprint migration rewrote %s row(s)", len(updates))
+        return True
+
+    written = _rewrite_candidate_payloads(conn, restamp)
+    if written:
+        _LOG.info("candidate fingerprint migration rewrote %s row(s)", written)
+
+
+def _clear_stale_duplicate_flags(conn: sqlite3.Connection) -> None:
+    """Drop pending duplicate badges that rested on similarity of the old tokens.
+
+    Kept: links to a candidate with the same work item id or a still equal
+    fingerprint, and exact memory matches (score 1.0). Cards already decided
+    keep what the reviewer saw. The confidence lowered with the badge stays:
+    the value before it was never stored. The next refresh re-derives the rest.
+    """
+    from .memory_ingestion import CANDIDATE_DUPLICATE_KEYS, shares_work_item
+
+    targets: dict[str, tuple[str, str]] = {}
+    for page in _candidate_payload_pages(conn):
+        for candidate_id, payload in page:
+            metadata = payload["metadata"]
+            targets[candidate_id] = (str(metadata.get("fingerprint") or ""), str(metadata.get("work_item_id") or ""))
+
+    def clear(payload: dict[str, Any]) -> bool:
+        metadata = payload["metadata"]
+        if not metadata.get("duplicate"):
+            return False
+        duplicate_of = str(metadata.get("duplicate_of") or "")
+        target = targets.get(duplicate_of)
+        if target is not None and shares_work_item(metadata, {"work_item_id": target[1]}):
+            return False
+        if metadata.get("duplicate_kind") == "memory":
+            exact = metadata.get("duplicate_score") == 1.0
+        else:
+            exact = not duplicate_of or (target is not None and target[0] == str(metadata.get("fingerprint") or ""))
+        if exact:
+            return False
+        for key in CANDIDATE_DUPLICATE_KEYS:
+            metadata.pop(key, None)
+        metadata["duplicate"] = False
+        return True
+
+    cleared = _rewrite_candidate_payloads(conn, clear, "status = 'candidate'")
+    _LOG.info("candidate duplicate migration cleared %s stale similarity badge(s)", cleared)
 
 
 # Ordered (version, fn) steps; _migrate applies every step above the database's
@@ -112,6 +243,10 @@ MIGRATIONS: list[tuple[int, Callable[[Any, sqlite3.Connection], None]]] = [
     (4, _migration_004_memory_node_source_id),
     (5, _migration_005_candidate_fingerprint_v2),
     (6, _migration_006_candidate_fingerprint_v3),
+    (7, _migration_007_candidate_fingerprint_v4),
+    (8, _migration_008_stale_duplicate_flags),
+    (9, _migration_009_candidate_fingerprint_v5),
+    (10, _migration_010_drop_template_source_timeouts),
 ]
 
 

@@ -47,6 +47,30 @@ async function ensureServerOnline() {
     return false;
   }
 }
+// A restarted server issues a new API token, so a window left open from the previous run gets 403 on every
+// call. Poll the server and reload once the served page carries a different token; the reloaded page then
+// tells the restarted launcher that a window is open, so it does not open a second one.
+const SERVER_RESTART_POLL_MS = 3000;
+const SERVER_RESTART_POLL_TIMEOUT_MS = 10000;
+function watchServerRestart() {
+  let polling = false;
+  setInterval(async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      const signal = AbortSignal.timeout(SERVER_RESTART_POLL_TIMEOUT_MS);
+      const response = await fetch("/api/health", { method: "GET", cache: "no-store", headers: authHeaders(), signal });
+      if (response.status !== 403) return;
+      const page = await (await fetch("/", { cache: "no-store", signal })).text();
+      const match = page.match(/<meta name="architectos-token" content="([^"]*)">/);
+      if (match && match[1] && match[1] !== AUTH_TOKEN) window.location.reload();
+    } catch (_error) {
+      // The server is down or restarting: keep polling.
+    } finally {
+      polling = false;
+    }
+  }, SERVER_RESTART_POLL_MS);
+}
 // Shared SSE reader for the /api/*/stream endpoints: yields parsed `data:` events,
 // skipping malformed frames instead of killing the stream.
 async function* readSseEvents(response) {
@@ -71,4 +95,4 @@ async function* readSseEvents(response) {
   }
 }
 
-export { api, authHeaders, ensureServerOnline, readSseEvents };
+export { api, authHeaders, ensureServerOnline, readSseEvents, watchServerRestart };

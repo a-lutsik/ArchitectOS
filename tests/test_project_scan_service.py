@@ -164,7 +164,7 @@ class ProjectScanServiceTests(unittest.TestCase):
             self.assertTrue((inbox / "notes.md").is_file())
             self.assertTrue((inbox / "snippet.py").is_file())
 
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["inbox"], "limit": 10})
+            result = service.ingest_memory({"project_id": "architectos", "sources": ["inbox"], "limit": 10, "ingest_mode": "candidates"})
             self.assertEqual(result["warnings"], [])
             self.assertEqual(result["count"], 2)
             self.assertEqual({item["source_type"] for item in result["candidates"]}, {"inbox"})

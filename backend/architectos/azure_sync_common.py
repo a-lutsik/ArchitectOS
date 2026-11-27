@@ -5,12 +5,26 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any
 
 from .mcp import MCPError
 from .tool_gateway import mcp_tool_error_text
 
 _LOG = logging.getLogger("architectos.service")
+
+# @azure-devops/mcp fences tool text as "<<hex>> [UNTRUSTED ... CONTENT ...] <<hex>>\n<body>\n<</hex>>".
+_UNTRUSTED_FENCE_RE = re.compile(r"^<<([0-9a-f]+)>>\s*\[UNTRUSTED [^\]]*\]\s*<<\1>>\s*(.*?)\s*(?:<</\1>>)?$", re.S | re.I)
+
+
+def _azure_text_payload(text: str) -> Any:
+    """Parse one MCP text part as JSON, looking inside the UNTRUSTED fence when present."""
+    fenced = _UNTRUSTED_FENCE_RE.match(text)
+    body = fenced.group(2).strip() if fenced else text
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        return {"text": body}
 
 
 class AzureSyncCommonMixin:
@@ -64,12 +78,8 @@ class AzureSyncCommonMixin:
                 for item in content:
                     if isinstance(item, dict) and item.get("type") == "text":
                         text = str(item.get("text") or "").strip()
-                        if not text:
-                            continue
-                        try:
-                            payloads.append(json.loads(text))
-                        except json.JSONDecodeError:
-                            payloads.append({"text": text})
+                        if text:
+                            payloads.append(_azure_text_payload(text))
                     elif isinstance(item, dict):
                         payloads.append(item)
             payloads.append(result)
@@ -78,10 +88,7 @@ class AzureSyncCommonMixin:
         elif isinstance(result, str):
             text = result.strip()
             if text:
-                try:
-                    payloads.append(json.loads(text))
-                except json.JSONDecodeError:
-                    payloads.append({"text": text})
+                payloads.append(_azure_text_payload(text))
         return payloads
 
     @staticmethod

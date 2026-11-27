@@ -104,7 +104,10 @@ class IngestionRescanMixin:
                     "ingest_mode": payload.get("ingest_mode") or payload.get("mode"),
                     "limit": 0,
                 })
-            except ValueError as exc:
+            except Exception as exc:  # noqa: BLE001 - one failing project must not stop the rescan of the others
+                if not isinstance(exc, ValueError):
+                    _LOG.exception("memory rescan failed: project=%s (%s) sources=%d", project.name, project.id, len(source_ids))
+                    self._log_ingest(f"Rescan of {project.name or project.id} failed: {type(exc).__name__}: {exc}", level="error")
                 warnings.append(f"{project.name or project.id}: {exc}")
                 continue
             warnings.extend(str(item) for item in (ingest.get("warnings") or []))

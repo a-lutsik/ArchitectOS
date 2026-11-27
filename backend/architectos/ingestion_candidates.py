@@ -12,6 +12,7 @@ from typing import Any
 
 from .candidate_identity import candidate_origin_key
 from .memory_dedup import DedupDecision, source_hash
+from .memory_ingestion import current_fingerprint_metadata, shares_work_item
 from .models import MemoryNode, owned_by, utc_now
 from .storage import sanitize_payload
 
@@ -813,9 +814,14 @@ class IngestionCandidatesMixin:
             if not cid:
                 continue
             parent.setdefault(cid, cid)
-            meta = dict(item.get("metadata") or {})
+            stored = dict(item.get("metadata") or {})
+            meta = current_fingerprint_metadata(str(item.get("label") or ""), str(item.get("text") or ""), stored)
             dup_of = str(meta.get("duplicate_of") or "").strip()
-            if dup_of and dup_of in by_id:
+            # A link an older build derived from its own tokens is not evidence;
+            # one resting on a shared work item id still is.
+            if dup_of in by_id and (
+                meta is stored or shares_work_item(meta, dict(by_id[dup_of].get("metadata") or {}))
+            ):
                 union(cid, dup_of)
             fp = str(meta.get("fingerprint") or "").strip()
             if fp:

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from backend.architectos.launcher import build_app_window_command, clear_runtime_state, find_available_port, read_runtime_state, write_runtime_state
+from backend.architectos.launcher import build_app_window_command, clear_runtime_state, find_available_port, open_app_window, read_runtime_state, write_runtime_state
 from backend.architectos.mcp import MCPError
 from backend.architectos.service import ArchitectOSService
 from backend.architectos.storage import sanitize_text
@@ -469,7 +469,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             (root / "app.py").write_text("def run():\n    return 'candidate code memory'\n", encoding="utf-8")
             service = ArchitectOSService(root)
             service.repository.upsert_chat({"id": "chat-ingest", "project_id": "architectos", "title": "Ingest chat", "messages": [{"role": "user", "text": "Remember the review queue."}, {"role": "assistant", "text": "Use candidates before durable memory."}], "favorite": False, "created_at": "now"})
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["docs", "code", "chat", "git"], "limit": 10})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["docs", "code", "chat", "git"], "limit": 10})
             source_types = {candidate["source_type"] for candidate in result["candidates"]}
             self.assertIn("docs", source_types)
             self.assertIn("code", source_types)
@@ -494,7 +494,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             (inbox / "meeting-notes.md").write_text("# Sync notes\n\nDecision: discount applies after tax removal.\n", encoding="utf-8")
             (inbox / "todo.txt").write_text("Remember: review queue SLA is 2 days.", encoding="utf-8")
             (inbox / "image.png").write_bytes(b"\x89PNG\r\n")  # non-text: skipped
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["inbox"], "limit": 10})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["inbox"], "limit": 10})
             inbox_candidates = [c for c in result["candidates"] if c["source_type"] == "inbox"]
             self.assertEqual(len(inbox_candidates), 2)
             labels = {c["label"] for c in inbox_candidates}
@@ -514,7 +514,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             service = ArchitectOSService(root)
             service.update_settings({"memory_ingest": {"inbox_dir": str(drop)}})
             self.assertEqual(service._inbox_dir(), drop)
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["folder"], "limit": 5})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["folder"], "limit": 5})
             inbox_candidates = [c for c in result["candidates"] if c["source_type"] == "inbox"]
             self.assertEqual(len(inbox_candidates), 1)
             self.assertEqual(inbox_candidates[0]["label"], "Inbox: adr.md")
@@ -649,6 +649,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
                 "all_projects": False,
                 "sources": ["docs"],
                 "limit": 5,
+                "ingest_mode": "candidates",
                 "include_mcp": False,
             })
             self.assertTrue(scheduled["scheduled"])
@@ -988,7 +989,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             fake = FakeGranolaMCP()
             service.mcp_manager = fake
 
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["granola"], "limit": 5})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["granola"], "limit": 5})
 
             self.assertEqual(result["warnings"], [])
             self.assertEqual(result["count"], 1)
@@ -1026,7 +1027,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             service = ArchitectOSService(Path(tmp))
             fake = FakeGranolaMCP()
             service.mcp_manager = fake
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["granola"], "limit": 12})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["granola"], "limit": 12})
             self.assertEqual(result["count"], 12)
             self.assertEqual(len(fake.get_calls), 2)
             self.assertEqual(len(fake.get_calls[0]), 10)
@@ -1062,7 +1063,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             service = ArchitectOSService(Path(tmp))
             service.mcp_manager = FakeGranolaMCP()
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["granola"], "limit": 10})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["granola"], "limit": 10})
             self.assertEqual(result["count"], 2)
             labels = {item["label"] for item in result["candidates"]}
             self.assertIn("Granola: First Sync", labels)
@@ -1141,7 +1142,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             fake = FakeGranolaMCP()
             service.mcp_manager = fake
 
-            first = service.ingest_memory({"project_id": "architectos", "sources": ["granola"], "limit": 5})
+            first = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["granola"], "limit": 5})
             self.assertEqual(first["count"], 1)
             meeting = first["candidates"][0]
             service.reject_memory_candidate(meeting["id"], {"reason": "not useful"})
@@ -1201,7 +1202,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             service = ArchitectOSService(root)
             service.mcp_manager = FailingGranolaMCP()
 
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["docs", "granola"], "limit": 5})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["docs", "granola"], "limit": 5})
 
             self.assertGreaterEqual(result["count"], 1)
             self.assertTrue(any(candidate["source_type"] == "docs" for candidate in result["candidates"]))
@@ -1219,7 +1220,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             (root / "README.md").write_text("# Docs only", encoding="utf-8")
             service = ArchitectOSService(root)
             project = service.repository.add_project("CodeScan", str(root), "")
-            result = service.ingest_memory({"project_id": project.id, "sources": ["code"], "limit": 20, "root_path": str(root)})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": project.id, "sources": ["code"], "limit": 20, "root_path": str(root)})
             refs = {item["source_ref"] for item in result["candidates"] if item["source_type"] == "code"}
             self.assertIn("src/App.java", refs)
             self.assertIn("src/widget.tsx", refs)
@@ -1829,7 +1830,7 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             (root / "meetings" / "2026-07-05-sync.md").write_text("# Architecture Sync\n\nAttendees: team\n\n## Notes\nReviewed memory ingestion.\n\n## Decisions\nPromote candidates manually.\n\n## Action Items\nAdd duplicate detection.", encoding="utf-8")
             service = ArchitectOSService(root)
             service.add_memory({"project_id": "architectos", "label": "Use Local Memory", "type": "Decision", "scope": "project", "text": "Decision: Use local memory for ArchitectOS ingestion."})
-            result = service.ingest_memory({"project_id": "architectos", "sources": ["adr", "issues", "prs", "meetings"], "limit": 20})
+            result = service.ingest_memory({"ingest_mode": "candidates", "project_id": "architectos", "sources": ["adr", "issues", "prs", "meetings"], "limit": 20})
             source_types = {candidate["source_type"] for candidate in result["candidates"]}
             self.assertIn("adr", source_types)
             self.assertIn("issue", source_types)
@@ -1844,6 +1845,96 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             cluster_names = {candidate["metadata"]["cluster"] for candidate in clusters}
             self.assertIn("feature", cluster_names)
             self.assertIn("fix", cluster_names)
+
+    def test_direct_memory_write_reads_the_graph_once_per_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(6):
+                (root / f"note{index}.md").write_text(
+                    f"# Note {index}\n\nDecision: batch write number {index} must not rescan the graph.", encoding="utf-8"
+                )
+            service = ArchitectOSService(root)
+            real_list_nodes = service.repository.list_nodes
+            real_list_edges = service.repository.list_edges
+            calls = {"nodes": 0, "edges": 0}
+
+            def counting_list_nodes(*args, **kwargs):
+                calls["nodes"] += 1
+                return real_list_nodes(*args, **kwargs)
+
+            def counting_list_edges(*args, **kwargs):
+                calls["edges"] += 1
+                return real_list_edges(*args, **kwargs)
+
+            with mock.patch.object(service.repository, "list_nodes", counting_list_nodes), \
+                    mock.patch.object(service.repository, "list_edges", counting_list_edges):
+                result = service.ingest_memory({"project_id": "architectos", "sources": ["docs"], "limit": 20})
+            self.assertGreaterEqual(result["memory_written"], 6)
+            # One snapshot for the batch, not one full read per written node.
+            self.assertLessEqual(calls["nodes"], 4, calls)
+            self.assertEqual(calls["edges"], 0, calls)
+
+    def test_memory_ingest_writes_directly_to_memory_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Default Mode\n\nDecision: ingest without a mode should skip the review queue.", encoding="utf-8")
+            service = ArchitectOSService(root)
+            result = service.ingest_memory({"project_id": "architectos", "sources": ["docs"], "limit": 5})
+            self.assertEqual(result["ingest_mode"], "memory")
+            self.assertEqual(result["count"], 0)
+            self.assertGreaterEqual(result["memory_written"], 1)
+            self.assertEqual(service.repository.count_memory_candidates_by_status("architectos")["pending"], 0)
+
+    def test_source_configured_for_review_is_queued_when_request_has_no_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Review Mode\n\nDecision: this source asks for human review first.", encoding="utf-8")
+            service = ArchitectOSService(root)
+            docs = next(item for item in service.ensure_project_sources("architectos") if item["kind"] == "docs")
+            service.update_source(docs["id"], {"kind": docs["kind"], "config": {**docs["config"], "ingest_mode": "candidates", "enabled": True}})
+
+            # The scheduler and the rescan send no ingest_mode: the source's own setting decides.
+            queued = service.ingest_memory({"project_id": "architectos", "sources": [docs["id"]], "limit": 5, "trigger": "scheduler"})
+            self.assertGreaterEqual(queued["count"], 1)
+            self.assertEqual(queued["direct_count"], 0)
+
+            # An explicit request mode still wins over the source setting.
+            forced = service.ingest_memory({"project_id": "architectos", "sources": [docs["id"]], "limit": 5, "ingest_mode": "memory"})
+            self.assertEqual(forced["count"], 0)
+
+    def test_mixed_source_modes_without_request_mode_split_memory_and_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            for index in range(3):
+                (root / "docs" / f"guide{index}.md").write_text(f"# Guide {index}\n\nDecision: guide {index} covers topic {index}.\n", encoding="utf-8")
+                (root / f"mod{index}.py").write_text(f"def handler_{index}():\n    return {index}\n", encoding="utf-8")
+            service = ArchitectOSService(root)
+            sources = {item["kind"]: item for item in service.ensure_project_sources("architectos")}
+            for kind, mode in (("docs", "memory"), ("code", "candidates")):
+                service.update_source(sources[kind]["id"], {"kind": kind, "config": {**sources[kind]["config"], "ingest_mode": mode, "enabled": True}})
+            ids = [sources["docs"]["id"], sources["code"]["id"]]
+
+            mixed = service.ingest_memory({"project_id": "architectos", "sources": ids, "limit": 0})
+            self.assertEqual(mixed["ingest_mode"], "per-source")
+            self.assertGreaterEqual(mixed["direct_count"], 1)
+            self.assertTrue(mixed["candidates"] and all(item["source_type"] == "code" for item in mixed["candidates"]))
+
+    def test_ingest_limit_caps_both_destinations_together(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            for index in range(3):
+                (root / "docs" / f"guide{index}.md").write_text(f"# Guide {index}\n\nDecision: guide {index} covers topic {index}.\n", encoding="utf-8")
+                (root / f"mod{index}.py").write_text(f"def handler_{index}():\n    return {index}\n", encoding="utf-8")
+            service = ArchitectOSService(root)
+            sources = {item["kind"]: item for item in service.ensure_project_sources("architectos")}
+            for kind, mode in (("docs", "memory"), ("code", "candidates")):
+                service.update_source(sources[kind]["id"], {"kind": kind, "config": {**sources[kind]["config"], "ingest_mode": mode, "enabled": True}})
+
+            result = service.ingest_memory({"project_id": "architectos", "sources": [sources["docs"]["id"], sources["code"]["id"]], "limit": 1})
+
+            self.assertEqual(result["direct_count"] + result["count"], 1)
 
     def test_memory_ingest_can_write_candidates_directly_to_memory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2903,6 +2994,24 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             self.assertGreater(selected, busy_port)
         finally:
             sock.close()
+
+    def test_launcher_app_window_outlives_server_process_group(self) -> None:
+        url = "http://127.0.0.1:8765"
+        chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        with mock.patch("backend.architectos.launcher.sys.platform", "darwin"):
+            self.assertEqual(
+                build_app_window_command(chrome, url),
+                ["/usr/bin/open", "-n", "-a", "/Applications/Google Chrome.app", "--args", f"--app={url}"],
+            )
+            self.assertEqual(build_app_window_command("/usr/local/bin/chromium", url), ["/usr/local/bin/chromium", f"--app={url}"])
+        with mock.patch("backend.architectos.launcher.sys.platform", "linux"):
+            self.assertEqual(build_app_window_command("/usr/bin/google-chrome", url), ["/usr/bin/google-chrome", f"--app={url}"])
+            with mock.patch("backend.architectos.launcher.find_app_browser", return_value="/usr/bin/google-chrome"), \
+                    mock.patch("backend.architectos.launcher.subprocess.Popen") as popen:
+                self.assertEqual(open_app_window(url)["mode"], "app-window")
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0], ["/usr/bin/google-chrome", f"--app={url}"])
+        self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
 
 
 if __name__ == "__main__":

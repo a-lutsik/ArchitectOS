@@ -16,11 +16,11 @@ _LOG = logging.getLogger("architectos.service")
 class IngestionTimeoutsMixin:
     def _normalize_ingest_mode(self, value: Any) -> str:
         raw = str(value or "").strip().lower().replace("-", "_")
-        if raw in {"memory", "direct", "direct_memory", "direct_to_memory", "add_to_memory"}:
+        if raw in {"", "memory", "direct", "direct_memory", "direct_to_memory", "add_to_memory"}:
             return "memory"
         if raw in {"candidate", "candidates", "review", "review_queue"}:
             return "candidates"
-        if raw in {"", "mixed", "legacy", "auto"}:
+        if raw in {"mixed", "legacy", "auto"}:
             return "mixed"
         raise ValueError("ingest_mode must be candidates, memory, or mixed")
 
@@ -40,12 +40,18 @@ class IngestionTimeoutsMixin:
             elif isinstance(entry, (int, float, str)):
                 per_source = {"source": entry}
 
+        # The source binding's own ``config.timeouts`` ({item, source|total}) overrides the adapter
+        # defaults; timeouts passed explicitly with the ingest request still win over it.
+        raw_configured = payload.get("_source_timeouts")
+        configured = raw_configured if isinstance(raw_configured, dict) else {}
+
         source_key = source.replace("-", "_")
         item_raw = (
             per_source.get("item")
             or per_source.get("item_timeout")
             or payload.get(f"{source_key}_item_timeout")
             or payload.get("item_timeout")
+            or configured.get("item")
             or item_default
         )
         source_raw = (
@@ -53,6 +59,8 @@ class IngestionTimeoutsMixin:
             or per_source.get("source_timeout")
             or payload.get(f"{source_key}_source_timeout")
             or payload.get("source_timeout")
+            or configured.get("source")
+            or configured.get("total")
             or source_default
         )
         try:
