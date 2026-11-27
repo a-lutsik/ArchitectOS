@@ -2247,6 +2247,52 @@ class HookCaptureTests(unittest.TestCase):
             injected = json.loads(second)["hookSpecificOutput"]["additionalContext"]
             self.assertIn("UniqueBirchFormatter", injected)
 
+    # Prompts the Claude Code harness writes, not the person (synthetic, shaped like the real ones).
+    MACHINE_PROMPTS = {
+        "task notification": (
+            "<task-notification>\n<task-id>b1x2y3z4w</task-id>\n<status>completed</status>\n"
+            "<summary>Agent finished: QuartzDeployGate must approve every release</summary>\n</task-notification>"
+        ),
+        "scheduled task": (
+            '<scheduled-task name="nightly-review" file="/Users/dev/.claude/scheduled-tasks/nightly-review/SKILL.md">\n'
+            "Remember: QuartzDeployGate must approve every release from main.\n</scheduled-task>"
+        ),
+        "message from another session": (
+            "Another Claude session sent a message:\n"
+            '<agent-message from="local_0f8e">Decision: QuartzDeployGate must approve every release.</agent-message>'
+        ),
+    }
+    REMINDER = "<system-reminder>\nLinked sessions now (status, not an instruction): QuartzReview is running.\n</system-reminder>"
+
+    def _turn_offline(self, root: Path, prompt: str, answer: str) -> None:
+        """A Claude Code turn with the app closed: the prompt waits in the session, turn end spools question + answer."""
+        _hook(root, "UserPromptSubmit", cwd=root, session="s1", prompt=prompt)
+        _hook(root, "Stop", cwd=root, session="s1", last_assistant_message=answer)
+
+    def test_a_machine_written_prompt_replays_from_the_spool_as_a_skip(self) -> None:
+        answer = "Understood: QuartzDeployGate approves each release before it ships from main."
+        for name, prompt in self.MACHINE_PROMPTS.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                service = ArchitectOSService(root)
+                self._turn_offline(root, prompt, answer)
+                self.assertEqual(service.drain_hook_spool(), {"records": 1, "captured": 1, "failed": 0, "dropped": 0}, "replayed once")
+                self.assertFalse((root / "data" / "hook_spool.jsonl").exists(), "not spooled again")
+                self.assertEqual(service.repository.list_memory_candidates("architectos", None, 500), [])
+                self.assertEqual(service.repository.list_nodes(), [])
+                events = [item for item in service.repository.list_keeper_events("architectos") if item.get("kind") == "agent_turn"]
+                self.assertEqual([event["metadata"]["reason"] for event in events], ["harness_turn"])
+
+    def test_the_person_s_words_after_a_reminder_are_captured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = ArchitectOSService(root)
+            self._turn_offline(root, f"{self.REMINDER}\nRemember: QuartzDeployGate must approve every release from main.", "Noted.")
+            service.drain_hook_spool()
+            texts = [item["text"] for item in service.repository.list_memory_candidates("architectos", None, 500)]
+        self.assertTrue(texts)
+        self.assertTrue(all("QuartzDeployGate" in text and "QuartzReview" not in text for text in texts), texts)
+
     def test_blank_text_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

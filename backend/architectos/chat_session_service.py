@@ -21,6 +21,7 @@ from typing import Any, Iterable, TypeGuard
 
 from .adapters_base import is_local_memory_stub_text
 from .candidate_identity import AUTO_CAPTURE_MODE, candidate_claim_key, candidate_origin_key
+from .capture_noise import split_harness_prompt
 from .chat_memory import (
     collapse_similar_facts,
     evaluate_chat_turn,
@@ -953,6 +954,8 @@ class ChatSessionServiceMixin:
         actual_project_id = caller_project_id or "architectos"
         user = str(user_text or "").strip()
         assistant = str(assistant_text or "").strip()
+        # Only the person's words are mined; harness text (reminders, notifications) never is.
+        human, harness_blocks = split_harness_prompt(user)
         if hook:
             packed = self.hook_context(
                 user or assistant, project_id=actual_project_id, scope=scope, limit=limit,
@@ -965,10 +968,13 @@ class ChatSessionServiceMixin:
         mode = policy["chat_memory_mode"]
         source_ref = stable_id("mcp_turn", actual_project_id, user[:240], assistant[:240])
         trigger = f"hook_turn:{client}" if client else "mcp_turn"
-        if capture:
-            verdict = evaluate_chat_turn(user, assistant, mode=mode)
+        if capture and harness_blocks and not human:
+            # A machine-written turn: the reply to it is no person's dialog either.
+            facts, extraction, kept, reason = [], {"extractor": None}, False, "harness_turn"
+        elif capture:
+            verdict = evaluate_chat_turn(human, assistant, mode=mode)
             facts, extraction = self._capture_facts_for_turn(
-                user, assistant, verdict, project_id=actual_project_id, known_hits=packed.get("hits") or [],
+                human, assistant, verdict, project_id=actual_project_id, known_hits=packed.get("hits") or [],
                 chat_id=source_ref, trigger=trigger, policy=policy,
             )
             kept = bool(facts) if extraction.get("extractor") == "llm" else bool(verdict.keep)
@@ -1024,10 +1030,16 @@ class ChatSessionServiceMixin:
                     "hits": len(hits),
                     "atoms": len(atoms),
                     "extractor": extraction.get("extractor"),
+                    **({"reason": reason, "harness_blocks": harness_blocks} if harness_blocks else {}),
                 },
             )
         except Exception as exc:  # noqa: BLE001 - counters must never break the turn
             _LOG.warning("agent turn event skipped for project %s: %s", actual_project_id, exc)
+        if harness_blocks:
+            _LOG.info(
+                "memory turn project=%s trigger=%s: harness text cut (%s), human chars=%d, reason=%s atoms=%d",
+                actual_project_id, trigger, ",".join(harness_blocks), len(human), reason, len(atoms),
+            )
         _LOG.debug(
             "memory turn project=%s trigger=%s hits=%s atoms=%s pack_tokens=%s timing=%s",
             actual_project_id, trigger, len(hits), len(atoms), pack_tokens, timing,

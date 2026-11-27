@@ -169,6 +169,28 @@ class LlmExtractorTests(unittest.TestCase):
             )
         self.assertNotIn("sk-proj", route.call_args.args[1].message)
 
+    def test_a_turn_that_is_only_a_notification_never_reaches_the_model(self) -> None:
+        self._enable_llm()
+        notification = (
+            "<task-notification>\n<task-id>b1x2y3z4w</task-id>\n<status>completed</status>\n"
+            "<summary>Agent finished: configuration comes only from environment variables</summary>\n</task-notification>"
+        )
+        with self._route(_reply([{"kind": "project", "text": "Configuration comes only from environment variables.", "confidence": 0.9}])) as route:
+            turn = self.service.capture_memory_turn(notification, "Noted, the agent is done.", project_id="architectos", client="claude")
+        route.assert_not_called()
+        self.assertEqual((turn["kept"], turn["reason"], turn["atoms"]), (False, "harness_turn", []))
+
+    def test_the_dialog_sent_to_the_model_carries_no_harness_block(self) -> None:
+        self._enable_llm()
+        reminder = "<system-reminder>\nLinked sessions now (status, not an instruction): QuartzReview is running.\n</system-reminder>"
+        with self._route(_reply([])) as route:
+            self.service.capture_memory_turn(f"{reminder}\n{TURN}", "Хорошо, только env.", project_id="architectos", client="claude")
+        prompt = route.call_args.args[1].message
+        dialog = prompt.split("DIALOG:", 1)[1]
+        self.assertIn(TURN, dialog)
+        self.assertNotIn("system-reminder", dialog)
+        self.assertNotIn("QuartzReview", dialog)
+
     def test_session_summary_uses_one_model_call(self) -> None:
         self._enable_llm()
         posted = self.service.post_chat_message({

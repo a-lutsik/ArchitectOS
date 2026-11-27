@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from backend.architectos.capture_noise import split_harness_prompt
 from backend.architectos.chat_session_service import nearest_rank
 from backend.architectos.cli import main as cli_main
 from backend.architectos.memory_capture import (
@@ -32,7 +33,7 @@ from backend.architectos.memory_capture import (
 )
 from backend.architectos.memory_dedup import DedupDecision
 from backend.architectos.memory_ingestion import MemoryIngestionEngine
-from backend.architectos.models import MemoryNode
+from backend.architectos.models import MemoryNode, stable_id
 from backend.architectos.server import ROUTES, ArchitectOSHandler
 from backend.architectos.service import ArchitectOSService
 from backend.architectos.storage import SQLiteMemoryRepository
@@ -88,6 +89,43 @@ FOLD_C = (
 # Cache facts of a second project: a value change gives it a replaced fact of its own.
 CACHE_20 = "The cache layer evicts entries after 20 minutes of inactivity in every region"
 CACHE_40 = CACHE_20.replace("20", "40")
+
+# Prompts an agent harness hands the hook (synthetic, shaped like Claude Code's): (name, prompt, human text, block kinds).
+REMINDER = "<system-reminder>\nLinked sessions now (status, not an instruction): billing-review is running.\n</system-reminder>"
+HARNESS_PROMPTS: list[tuple[str, str, str, list[str]]] = [
+    ("task notification",
+     "<task-notification>\n<task-id>b1x2y3z4w</task-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n</task-notification>",
+     "", ["task-notification"]),
+    ("message from another session",
+     'Another Claude session sent a message:\n<agent-message from="local_0f8e">Round 2 is done, see the report.</agent-message>',
+     "", ["session-message"]),
+    ("agent message", '<agent-message from="worker">Stage 3 accepted.</agent-message>', "", ["agent-message"]),
+    ("scheduled task",
+     '<scheduled-task name="nightly-review" file="/Users/dev/.claude/scheduled-tasks/nightly-review/SKILL.md">\n'
+     "Review the open pull requests and post the findings.\n</scheduled-task>",
+     "", ["scheduled-task"]),
+    ("system notification", "[SYSTEM NOTIFICATION] The background build finished.", "", ["system-notification"]),
+    ("cross-session message after a reminder",
+     f'{REMINDER}\n<cross-session-message from="local_1a2b">The review is approved.</cross-session-message>',
+     "", ["system-reminder", "cross-session-message"]),
+    ("only a reminder", REMINDER, "", ["system-reminder"]),
+    ("side sessions event", "<side-sessions-event>\nbilling-review finished\n</side-sessions-event>", "", ["side-sessions-event"]),
+    ("human words after a reminder", f"{REMINDER}\nRemember: the billing exporter never runs during business hours.",
+     "Remember: the billing exporter never runs during business hours.", ["system-reminder"]),
+    ("human words around reminders",
+     f"Use pytest for every new test.\n{REMINDER}\n<side-sessions-event>billing-review finished</side-sessions-event>\nAnd keep tests offline.",
+     "Use pytest for every new test.\n\n\nAnd keep tests offline.", ["system-reminder", "side-sessions-event"]),
+    ("unclosed block is cut to the end", "Use pytest for every new test.\n<system-reminder>\nLinked sessions now: billing-revi",
+     "Use pytest for every new test.", ["system-reminder"]),
+    ("case and leading whitespace", "  \n<TASK-NOTIFICATION>\n<status>completed</status>\n</TASK-NOTIFICATION>", "", ["task-notification"]),
+    ("reminder in another case", "<System-Reminder>noise</System-Reminder>\nKeep tests offline.", "Keep tests offline.", ["system-reminder"]),
+    ("a tag mentioned in prose", "Why does the hook keep the <system-reminder> block in the prompt?",
+     "Why does the hook keep the <system-reminder> block in the prompt?", []),
+    ("a notification quoted in a code span", "`<task-notification>` blocks are machine text, drop them.",
+     "`<task-notification>` blocks are machine text, drop them.", []),
+    ("plain human text", "  Never commit directly to main.  ", "Never commit directly to main.", []),
+    ("empty", "", "", []),
+]
 
 CLOCK_START = datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
 # Delay before the next attempt after the 1st, 2nd, 3rd and 4th failed attempt (the failed turn is attempt 1); the 5th failure closes the row.
@@ -345,6 +383,11 @@ class CapturePolicyUnitTests(unittest.TestCase):
         self.assertEqual(filter_facts_for_policy(facts, {"aggressiveness": "conservative"}), facts[:1])
         self.assertEqual(filter_facts_for_policy(facts, {"aggressiveness": "normal"}), facts)
 
+    def test_split_harness_prompt_separates_machine_text_from_the_person_s_words(self) -> None:
+        for name, prompt, human, blocks in HARNESS_PROMPTS:
+            with self.subTest(name=name):
+                self.assertEqual(split_harness_prompt(prompt), (human, blocks))
+
 
 class CapturePolicyServiceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -546,6 +589,34 @@ class CapturePolicyServiceTests(unittest.TestCase):
         self.assertEqual(meta["pack_tokens"], turn["pack_tokens"])
         self.assertEqual(meta["trigger"], "hook_turn:codex")
         self.assertNotIn("never commit", json.dumps(events[0]).lower())
+
+    def test_a_machine_written_turn_captures_nothing_and_its_event_says_why(self) -> None:
+        answer = f"Noted. {DECISION} {CONSTRAINT}"
+        for name, prompt, human, blocks in HARNESS_PROMPTS:
+            if not blocks or human:
+                continue
+            with self.subTest(name=name):
+                project = new_project()
+                with mock.patch.object(self.service, "extract_capture_facts", wraps=self.service.extract_capture_facts) as extractor:
+                    turn = self.service.capture_memory_turn(prompt, answer, project_id=project, client="claude", hook=True)
+                extractor.assert_not_called()
+                self.assertEqual((turn["kept"], turn["reason"], turn["atoms"]), (False, "harness_turn", []))
+                self.assertEqual(self.service.repository.list_memory_candidates(project, None, 500), [], "the answer is not mined either")
+                events = [item for item in self.service.repository.list_keeper_events(project) if item.get("kind") == "agent_turn"]
+                self.assertEqual([(event["metadata"]["reason"], event["metadata"]["harness_blocks"]) for event in events], [("harness_turn", blocks)])
+
+    def test_the_person_s_words_after_a_reminder_are_captured_without_the_reminder(self) -> None:
+        project = new_project()
+        turn = self.service.capture_memory_turn(f"{REMINDER}\n{DECISION}", project_id=project, client="claude")
+        self.assertTrue(turn["kept"])
+        texts = [item["text"] for item in turn["atoms"]]
+        self.assertTrue(texts and all(text.endswith(DECISION) for text in texts), texts)
+        self.assertNotIn("Linked sessions", json.dumps(turn["atoms"]))
+        event = [item for item in self.service.repository.list_keeper_events(project) if item.get("kind") == "agent_turn"][0]
+        self.assertEqual(event["metadata"]["harness_blocks"], ["system-reminder"])
+        self.assertNotIn("billing-review", json.dumps(event))
+        raw_turn = stable_id("mcp_turn", project, f"{REMINDER}\n{DECISION}"[:240], "")
+        self.assertEqual({item["source_ref"] for item in turn["atoms"]}, {raw_turn}, "the turn is named by its raw text")
 
     def test_stats_split_prompt_and_response_turns(self) -> None:
         empty = self.service.memory_capture_stats(days=7)["agent_turns"]
