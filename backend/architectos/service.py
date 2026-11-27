@@ -55,8 +55,8 @@ class ArchitectOSService(AiRuntimeServiceMixin, SettingsRouterServiceMixin, Prov
         # Per-instance API token: the HTTP layer requires it for every /api/*
         # call so a malicious website cannot drive the local server (CSRF).
         self.auth_token = secrets.token_hex(32)
-        # Monotonic time of the last /api/* request that carried the valid token, so a restarted launcher can tell
-        # that a window is open.
+        # Monotonic time of the last /api/* request of the app window (valid token and X-ArchitectOS-Client), so a
+        # restarted launcher can tell that a window is open.
         self.last_client_seen_at: float | None = None
         # Monotonic time of the last /api/* request with a non-empty but wrong token, i.e. a window left open by the
         # previous run that is about to reload itself.

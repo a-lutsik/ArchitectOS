@@ -89,7 +89,15 @@ class ArchitectOSE2ETests(unittest.TestCase):
         forbidden_health_request({"X-ArchitectOS-Token": "stale-token"})
         self.assertIsNone(self.service.last_client_seen_at)
         self.assertIsInstance(self.service.stale_client_seen_at, float)
+        # Agent hooks and the IDE plugin hold the valid token too, but they are not the app window.
         self.request_json("GET", "/api/health")
+        self.assertIsNone(self.service.last_client_seen_at)
+        window = urllib.request.Request(
+            f"{self.base_url}/api/health",
+            headers={"X-ArchitectOS-Token": self.service.auth_token, "X-ArchitectOS-Client": "app"},
+        )
+        with urllib.request.urlopen(window, timeout=10) as response:
+            self.assertEqual(response.status, 200)
         self.assertIsInstance(self.service.last_client_seen_at, float)
 
     def test_validation_error_returns_400(self) -> None:

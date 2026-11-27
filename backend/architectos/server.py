@@ -28,6 +28,11 @@ _LOG = logging.getLogger(__name__)
 TOKEN_EXEMPT_PATHS = {"/api/mcp/oauth/callback"}
 ALLOWED_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]"}
 TOKEN_PLACEHOLDER = '<meta name="architectos-token" content="">'
+# Sent by the app's own page (frontend/api-client.js) beside the token. Agent hooks,
+# the IDE plugin and scripts hold the token too, so the token alone does not prove
+# that an app window is open.
+APP_CLIENT_HEADER = "X-ArchitectOS-Client"
+APP_CLIENT_WINDOW = "app"
 
 
 class ArchitectOSHandler(SimpleHTTPRequestHandler):
@@ -77,7 +82,8 @@ class ArchitectOSHandler(SimpleHTTPRequestHandler):
                 self.get_service().stale_client_seen_at = time.monotonic()
             self._json({"error": "forbidden"}, HTTPStatus.FORBIDDEN)
             return False
-        self.get_service().last_client_seen_at = time.monotonic()
+        if self.headers.get(APP_CLIENT_HEADER) == APP_CLIENT_WINDOW:
+            self.get_service().last_client_seen_at = time.monotonic()
         return True
 
     def _serve_index(self) -> None:

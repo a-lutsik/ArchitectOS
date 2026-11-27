@@ -3,8 +3,10 @@
 import { t } from "./state.js";
 
 const AUTH_TOKEN = (document.querySelector('meta[name="architectos-token"]') || {}).content || "";
+// X-ArchitectOS-Client tells the server the request comes from the app window, not from an agent that holds the
+// token too: a restarted launcher opens no new window only once this window is back.
 function authHeaders(extra = {}) {
-  return AUTH_TOKEN ? { "X-ArchitectOS-Token": AUTH_TOKEN, ...extra } : { ...extra };
+  return AUTH_TOKEN ? { "X-ArchitectOS-Token": AUTH_TOKEN, "X-ArchitectOS-Client": "app", ...extra } : { ...extra };
 }
 
 async function api(path, options = {}) {
