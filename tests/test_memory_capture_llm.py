@@ -201,6 +201,22 @@ class LlmExtractorTests(unittest.TestCase):
         route.assert_not_called()
         self.assertEqual((turn["kept"], turn["reason"], turn["atoms"]), (False, "harness_turn", []))
 
+    def test_a_fact_the_person_asked_to_keep_is_not_dropped_as_noise_when_the_model_restates_it(self) -> None:
+        self._enable_llm()
+        user = "Remember: billing review notes always go to /private/tmp/claude-501/billing/notes.md for the auditors."
+        restated = "Billing review notes always go to /private/tmp/claude-501/billing/notes.md for the auditors."
+        for evidence in (user, "billing review notes always go to /private/tmp/claude-501/billing/notes.md"):
+            with self.subTest(evidence=evidence):
+                project = f"project_{len(evidence)}"
+                fact = {"kind": "project", "type": "Constraint", "text": restated, "confidence": 0.9, "evidence": evidence}
+                with self._route(_reply([fact])):
+                    turn = self.service.capture_memory_turn(user, "", project_id=project, client="claude")
+                self.assertEqual([atom["metadata"]["auto_capture"]["outcome"] for atom in turn["atoms"]], ["written"])
+        # Control: without the person's request the same fact is harness noise.
+        with self._route(_reply([{**fact, "evidence": restated}])):
+            turn = self.service.capture_memory_turn(restated, "", project_id="project_control", client="claude")
+        self.assertEqual([atom["metadata"]["auto_capture"]["outcome"] for atom in turn["atoms"]], ["noise"])
+
     def test_the_dialog_sent_to_the_model_carries_no_harness_block(self) -> None:
         self._enable_llm()
         reminder = "<system-reminder>\nLinked sessions now (status, not an instruction): QuartzReview is running.\n</system-reminder>"

@@ -26,7 +26,7 @@ from typing import Any
 from .adapters import ProviderRequest
 from .adapters_base import is_local_memory_stub_text
 from .chat_memory import classify_fact_type
-from .fact_signals import FACT_KINDS, classify_fact_kind, detect_signals, signal_names
+from .fact_signals import FACT_KINDS, KEEP_REQUEST_SIGNALS, classify_fact_kind, detect_signals, signal_names
 from .storage import sanitize_text
 
 _LOG = logging.getLogger(__name__)
@@ -224,6 +224,9 @@ class CaptureExtractorMixin:
             confidence = round(max(0.5, min(0.95, confidence)), 2)
             evidence = sanitize_text(" ".join(str(item.get("evidence") or "").split()))[0].strip()[:240] or fact_text[:240]
             spoken_by_user = evidence.lower()[:80] in user_lower or fact_text.lower()[:80] in user_lower
+            # The model restates the fact and may drop "Remember:": the person's own line tells whether they asked to keep it.
+            said = " ".join(line for line in str(user_text or "").splitlines() if evidence.lower()[:80] in " ".join(line.lower().split()))
+            asked = detect_signals(f"{said} {evidence}") if spoken_by_user else {}
             facts.append({
                 "text": fact_text[:400],
                 "type": fact_type,
@@ -232,6 +235,7 @@ class CaptureExtractorMixin:
                 "evidence": evidence,
                 "source": "llm_user" if spoken_by_user else "llm_assistant",
                 "signals": signal_names(signals),
+                "requested": [name for name in KEEP_REQUEST_SIGNALS if asked.get(name)],
             })
             if len(facts) >= max(1, max_facts):
                 break

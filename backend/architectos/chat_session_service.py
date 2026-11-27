@@ -28,6 +28,7 @@ from .chat_memory import (
     facts_from_markdown_summary,
     infer_fact_subject,
 )
+from .fact_signals import KEEP_REQUEST_SIGNALS
 from .ingestion_candidates import DedupTargetChanged
 from .mcp_server import MCP_BIND_FILENAME, read_mcp_bind_project_id
 from .memory_capture import annotate_fact, auto_threshold, filter_facts_for_policy
@@ -52,8 +53,6 @@ AUTO_CAPTURE_SKIP_REASONS = {
     "other": ("type", "missing_source_ref", "stale", "write_failed"),
     "noise": ("noise",),
 }
-# Capture signals of a statement the person asked to keep: never judged as noise.
-NOISE_EXEMPT_SIGNALS = frozenset({"explicit_save", "marker"})
 
 
 class UndoConflict(ValueError):
@@ -379,7 +378,8 @@ class ChatSessionServiceMixin:
                     "kind": fact.get("kind") or "project",
                     # Redacted before the cut: a secret cut in two keeps a prefix too short to be redacted.
                     "evidence": sanitize_text(str(fact.get("evidence") or fact_text))[0][:240],
-                    "capture_signals": list(fact.get("signals") or []),
+                    # A request to keep the fact the person made in their own words, also when the fact restates them.
+                    "capture_signals": list(dict.fromkeys([*(fact.get("signals") or []), *(fact.get("requested") or [])])),
                     "trigger": trigger,
                     "session_revision": revision,
                     "chat_memory_mode": mode,
@@ -1147,7 +1147,8 @@ class ChatSessionServiceMixin:
         meta = dict(candidate.get("metadata") or {})
         if not str(candidate.get("source_ref") or "").strip():
             return self._close_auto_capture(candidate, "missing_source_ref", "the atom names no turn it came from")
-        noise = "" if NOISE_EXEMPT_SIGNALS & set(meta.get("capture_signals") or []) else statement_noise(candidate_statement(candidate))
+        asked = any(name in (meta.get("capture_signals") or []) for name in KEEP_REQUEST_SIGNALS)
+        noise = "" if asked else statement_noise(candidate_statement(candidate))
         if noise:
             _LOG.info("auto capture candidate=%s project=%s: noise rule %s", candidate.get("id"), candidate.get("project_id"), noise.split(":", 1)[0])
             return self._close_auto_capture(candidate, "noise", noise)
