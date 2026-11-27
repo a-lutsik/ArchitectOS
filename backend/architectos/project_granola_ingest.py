@@ -478,8 +478,10 @@ class ProjectGranolaIngestMixin:
         source_ref = str(meeting.get("url") or meeting.get("href") or meeting_id)
         richness = self._granola_meeting_body_richness(meeting) + min(len(transcript), 800)
         confidence = 0.86 if richness >= 400 else 0.74 if richness >= 180 else 0.58
+        # The card is keyed like the meeting's origin: its id, else its url; only a meeting with neither falls back to its position.
+        card_key = meeting_id or source_ref or f"meeting-{index}"
         return {
-            "id": stable_id("candidate", project_id, "granola", meeting_id or f"meeting-{index}"),
+            "id": stable_id("candidate", project_id, "granola", card_key),
             "project_id": project_id,
             "source_type": "granola",
             "source_ref": source_ref,

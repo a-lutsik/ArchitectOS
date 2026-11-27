@@ -470,6 +470,31 @@ class GranolaIngestTests(unittest.TestCase):
             labels = sorted(node.label for node in service.repository.list_nodes() if node.label.startswith("Granola: ") and node.status == "active")
         self.assertEqual(labels, ["Granola: Dashboard palette", "Granola: Hiring plan", "Granola: Ledger migration"])
 
+    def test_queued_meetings_with_a_url_but_no_id_each_keep_their_own_card(self) -> None:
+        def meeting(slug: str, title: str, note: str) -> str:
+            return (
+                f'<meeting title="{title}" url="https://notes.granola.ai/d/{slug}" date="Oct 1, 2026">'
+                f"<known_participants>Kate</known_participants><summary>{note}</summary></meeting>"
+            )
+
+        ledger = meeting("ledger", "Ledger migration", self.WEEKLY_DETAILS["m1"])
+        palette = meeting("palette", "Dashboard palette", self.WEEKLY_DETAILS["m2"])
+        fake = FakeGranolaMCP(pages={"": [ledger, palette]}, recent=[])
+        payload = {"project_id": "architectos", "sources": ["granola"], "limit": 0, "ingest_mode": "candidates"}
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._service(tmp, fake)
+            service.ingest_memory(payload)
+            # The url identifies the meeting, so a meeting listed on top must not take another meeting's card.
+            fake.pages = {"": [meeting("hiring", "Hiring plan", self.WEEKLY_DETAILS["m3"]), ledger, palette]}
+            for _ in range(2):
+                service.ingest_memory(payload)
+            cards = sorted(
+                str(card.get("label") or "")
+                for card in service.repository.list_memory_candidates("architectos", status=None, limit=None)
+                if str(card.get("label") or "").startswith("Granola: ")
+            )
+        self.assertEqual(cards, ["Granola: Dashboard palette", "Granola: Hiring plan", "Granola: Ledger migration"])
+
 
 if __name__ == "__main__":
     unittest.main()
