@@ -30,6 +30,11 @@ CAPTURE_REPROCESS_LEASE = "capture_reprocess_lock"
 CAPTURE_REPROCESS_LEASE_S = 15 * 60
 
 
+def index_is_current(index: dict[str, int]) -> bool:
+    """The dedup index pass finished: no batch hit the lock and no row is left outdated."""
+    return not index["locked"] and not index["remaining"]
+
+
 class CaptureReprocessMixin:
     """The one-time reprocessing of the old capture queue (``reprocess_capture_queue``)."""
 
@@ -52,7 +57,7 @@ class CaptureReprocessMixin:
         if not dry_run:
             # Before the lease: bringing a large index up to date may outlast it, and a second run only finds it done.
             index = self._current_dedup_index(run_id)
-            if index["remaining"]:
+            if not index_is_current(index):
                 return {**result, "status": "stopped", "dedup_index": index}
             if not self.repository.acquire_setting_lease(CAPTURE_REPROCESS_LEASE, run_id, CAPTURE_REPROCESS_LEASE_S):
                 _LOG.info("capture queue reprocess run=%s refused: another run holds the lease", run_id)
@@ -102,7 +107,7 @@ class CaptureReprocessMixin:
             self.repository.copy_database(root / "data" / "architectos.db")
             planner = ArchitectOSService(root)
             index = planner._current_dedup_index(run_id)
-            if index["remaining"]:
+            if not index_is_current(index):
                 return {"status": "stopped", "dedup_index": index}
             return {**planner._reprocess_capture_rows(limit, batch, finished="dry_run"), "dedup_index": index}
 
@@ -111,13 +116,18 @@ class CaptureReprocessMixin:
 
         The gate recomputes only ``MAX_STALE_RECOMPUTE`` outdated rows on the fly and the
         CLI runs no background refresh, so a plan made on an outdated index is not what
-        an apply then does. ``remaining`` above 0 means the index stayed outdated
-        (``database is locked``): the run does not decide anything.
+        an apply then does. ``locked`` 1 means a batch hit ``database is locked`` and the pass
+        stopped there: rows may be outdated (``remaining`` above 0) or, when the batch adding
+        rows for unindexed nodes was cut short, missing, which ``remaining`` does not count.
+        Either way the run does not decide anything.
         """
         rebuilt = self.rebuild_memory_dedup_index()
-        index = {key: int(rebuilt[key]) for key in ("recomputed", "stamped", "added", "remaining")}
-        if index["remaining"]:
-            _LOG.warning("capture queue reprocess run=%s stopped: %d dedup index row(s) still outdated", run_id, index["remaining"])
+        index = {key: int(rebuilt[key]) for key in ("recomputed", "stamped", "added", "locked", "remaining")}
+        if not index_is_current(index):
+            _LOG.warning(
+                "capture queue reprocess run=%s stopped: dedup index not current, locked=%d outdated=%d",
+                run_id, index["locked"], index["remaining"],
+            )
         else:
             _LOG.info(
                 "capture queue reprocess run=%s dedup index current: recomputed=%d stamped=%d added=%d",

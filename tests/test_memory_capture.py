@@ -35,6 +35,7 @@ from backend.architectos.memory_ingestion import MemoryIngestionEngine
 from backend.architectos.models import MemoryNode
 from backend.architectos.server import ROUTES, ArchitectOSHandler
 from backend.architectos.service import ArchitectOSService
+from backend.architectos.storage import SQLiteMemoryRepository
 
 DECISION = "Architecture decision: never commit directly to main."
 CONSTRAINT = "Constraint: always use pytest for tests in this repository."
@@ -2917,6 +2918,19 @@ class CaptureQueueReprocessTests(unittest.TestCase):
                 with self.subTest(dry_run=dry_run):
                     result = self._reprocess(dry_run=dry_run)
                     self.assertEqual((result["status"], result["processed"], result["dedup_index"]["remaining"]), ("stopped", 0, 3))
+        self.assertEqual(len(queued_atoms(self.service, "project_p")) + len(queued_atoms(self.service, "project_q")), len(KEYS))
+        self.assertEqual(backup_files(self.root), [])
+        self.assertEqual(self._reprocess(dry_run=False)["status"], "applied", "no lease was left behind")
+
+    def test_a_dedup_backfill_cut_short_by_a_lock_stops_the_run_before_any_row(self) -> None:
+        # No row is outdated, so ``remaining`` stays 0; the batch adding rows for unindexed nodes hits the lock.
+        backfill_locked = {"added": 0, "locked": 1, "remaining": 1, "cursor": 0}
+        with mock.patch.object(SQLiteMemoryRepository, "index_missing_dedup_rows", autospec=True, return_value=backfill_locked):
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run):
+                    result = self._reprocess(dry_run=dry_run)
+                    index = result["dedup_index"]
+                    self.assertEqual((result["status"], result["processed"], index["remaining"], index["locked"]), ("stopped", 0, 0, 1))
         self.assertEqual(len(queued_atoms(self.service, "project_p")) + len(queued_atoms(self.service, "project_q")), len(KEYS))
         self.assertEqual(backup_files(self.root), [])
         self.assertEqual(self._reprocess(dry_run=False)["status"], "applied", "no lease was left behind")
