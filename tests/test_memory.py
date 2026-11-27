@@ -227,13 +227,24 @@ class ArchitectOSMemoryTests(unittest.TestCase):
                 "message": fact,
                 "provider_id": "local-memory",
             })
+
+            def dump_nodes() -> list[str]:
+                return [node.id for node in service.repository.list_nodes() if node.status == "active" and node.metadata.get("template") == "chat"]
+
+            # The chat source writes to memory by default, and a request may ask for memory too:
+            # a transcript dump still only waits in the queue until its session is finalized.
             service.ingest_memory({"project_id": "architectos", "sources": ["chat"], "limit": 10})
+            service.ingest_memory({"project_id": "architectos", "sources": ["chat"], "limit": 10, "ingest_mode": "memory"})
+            before = service.list_memory_candidates("architectos")["candidates"]
+            self.assertTrue([item for item in before if (item.get("metadata") or {}).get("template") == "chat"])
+            self.assertEqual(dump_nodes(), [])
             service.finalize_chat_session(chat["chat"]["id"], force=True, trigger="manual")
             after = service.list_memory_candidates("architectos")["candidates"]
             mcp_cards = [item for item in after if item.get("source_type") == "mcp"]
             chat_cards = [item for item in after if item.get("source_type") == "chat"]
             self.assertTrue(mcp_cards)
             self.assertFalse(chat_cards)
+            self.assertEqual(dump_nodes(), [])
             ingested = service.ingest_memory({"project_id": "architectos", "sources": ["chat"], "limit": 10})
             dumps = [
                 item for item in ingested["candidates"]

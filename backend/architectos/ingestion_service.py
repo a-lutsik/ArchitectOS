@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from .candidate_identity import CHAT_DUMP_TEMPLATE
 from .chat_memory import _FACT_TYPE_RANK, _prefer_fact_type
 from .constants import (
     SYSTEM_PROJECT_ID,
@@ -207,7 +208,11 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                 self._log_ingest(f"Scanning {name}…", source=name, current=name)
                 result = self.ingest_source_binding(binding, project_id, payload, warnings)
                 binding_mode = ingest_mode if requested_mode else self._source_ingest_mode(binding)
-                (direct_candidates if binding_mode == "memory" else queued_candidates).extend(list(result.get("candidates") or []))
+                for candidate in result.get("candidates") or []:
+                    # A chat transcript dump lives only until its session is finalized
+                    # (retire_autoscan_chat_dumps removes queue cards): never write it to memory.
+                    is_chat_dump = str(dict(candidate.get("metadata") or {}).get("template") or "") == CHAT_DUMP_TEMPLATE
+                    (direct_candidates if binding_mode == "memory" and not is_chat_dump else queued_candidates).append(candidate)
                 imported = list(result.get("imported") or [])
                 adapter = str(dict(binding.get("config") or {}).get("adapter") or "")
                 if adapter == "azure-boards":
