@@ -6,6 +6,7 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from backend.architectos.mcp import MCPError
 from backend.architectos.service import ArchitectOSService
@@ -323,11 +324,13 @@ class GranolaIngestTests(unittest.TestCase):
             with self.assertLogs("architectos.service", level="INFO") as logs:
                 self._ingest(service)
             ingest_log = [entry["message"] for entry in service._memory_ingest_state.get("logs") or []]
-        excluded = [line for line in logs.output + ingest_log if "excluded meeting" in line]
-        self.assertTrue(any("m7" in line and "participant rule in title" in line for line in excluded))
-        self.assertTrue(any("m8" in line and "keyword rule in title" in line for line in excluded))
-        # The matched term is a person's name or a sensitive word: only the rule kind is logged.
-        self.assertFalse(any(term in line for line in excluded for term in ("Salary", "Andrew", "Wales", "Budget")))
+        for sink, lines in (("service log", logs.output), ("ingest log", ingest_log)):
+            excluded = [line for line in lines if "excluded meeting" in line]
+            with self.subTest(sink=sink):
+                self.assertTrue(any("m7" in line and "participant rule in title" in line for line in excluded))
+                self.assertTrue(any("m8" in line and "keyword rule in title" in line for line in excluded))
+                # The matched term is a person's name or a sensitive word: only the rule kind is logged.
+                self.assertFalse(any(term in line for line in excluded for term in ("Salary", "Andrew", "Wales", "Budget")))
 
     def test_meetings_data_without_parsed_meetings_is_a_warning(self) -> None:
         raw = '<meetings_data count="2"><meeting_v2 ref="x1">Sync</meeting_v2><meeting_v2 ref="x2">Plan</meeting_v2></meetings_data>'
@@ -436,18 +439,19 @@ class GranolaIngestTests(unittest.TestCase):
         self.assertEqual(after, nodes)
 
     def test_direct_ingest_restores_meetings_a_shared_title_node_had_overwritten(self) -> None:
-        # The state the label-derived id left behind: one node holding the meeting written last.
-        fake = FakeGranolaMCP(pages={"": [_meeting_xml("m3", "Weekly sync")]}, recent=[], details=self.WEEKLY_DETAILS)
+        fake = FakeGranolaMCP(pages={"": [_meeting_xml(mid, "Weekly sync") for mid in self.WEEKLY_DETAILS]}, recent=[], details=self.WEEKLY_DETAILS)
         payload = {"project_id": "architectos", "sources": ["granola"], "limit": 0}
         with tempfile.TemporaryDirectory() as tmp:
             service = self._service(tmp, fake)
-            service.ingest_memory(payload)
+            # The writer before the fix stored every meeting on the plain label id: the one written last held it.
+            with mock.patch.object(ArchitectOSService, "_source_item_id_salt", return_value=""):
+                service.ingest_memory(payload)
             collapsed = self._meeting_nodes(service)
-            fake.pages = {"": [_meeting_xml(mid, "Weekly sync") for mid in self.WEEKLY_DETAILS]}
             service.ingest_memory(payload)
             nodes = self._meeting_nodes(service)
+        self.assertEqual(len(collapsed), 1)
         self.assertEqual([meeting_id for meeting_id, _, _ in nodes], sorted(self.WEEKLY_DETAILS))
-        self.assertIn(collapsed[0], nodes)  # m3 keeps its node, id and content
+        self.assertIn(collapsed[0], nodes)  # the meeting it held keeps its node, id and content
 
 
 if __name__ == "__main__":

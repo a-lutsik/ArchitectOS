@@ -51,6 +51,12 @@ class HttpExtractTests(unittest.TestCase):
         self.assertIn("ok: yes", rows[0]["text"])
         self.assertNotIn("nested", rows[0]["text"])
 
+    def test_extract_json_items_carry_the_row_id_never_a_position(self) -> None:
+        payload = {"items": [{"id": 7, "title": "A", "body": "first body"}, {"title": "B", "body": "second body"}, "plain row text"]}
+        rows = extract_json_items(payload, {"items_path": "items", "label_field": "title", "text_fields": ["body"]})
+        # A row without an id of its own has none: its position changes whenever a row is added above it.
+        self.assertEqual([row["id"] for row in rows], ["7", "", ""])
+
     def test_detect_json_paths(self) -> None:
         paths = detect_json_paths({"data": {"items": [{"title": "x", "body": "y"}]}})
         self.assertTrue(any(p.startswith("data") for p in paths))

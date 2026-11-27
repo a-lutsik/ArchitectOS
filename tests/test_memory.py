@@ -9,12 +9,25 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from backend.architectos.launcher import build_app_window_command, clear_runtime_state, find_available_port, open_app_window, read_runtime_state, write_runtime_state
 from backend.architectos.mcp import MCPError
 from backend.architectos.service import ArchitectOSService
 from backend.architectos.storage import sanitize_text
+
+
+class _TrackerMCP:
+    """A generic MCP tracker whose ``list_items`` returns ``items`` as they are at the call."""
+
+    def __init__(self, items: list[dict[str, str]]) -> None:
+        self.items = items
+
+    def call_tool(self, server_id: str, tool: str, arguments: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        if tool != "list_items":
+            raise MCPError(tool)
+        return {"items": [dict(item) for item in self.items]}
 
 
 class ArchitectOSMemoryTests(unittest.TestCase):
@@ -1971,41 +1984,166 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             labels = {item["label"] for item in items["items"]}
             self.assertIn("Doc: docs/architecture.md", labels)
 
+    TRACKER_BODIES = {
+        "i1": "Payments team agreed to migrate the ledger service to Postgres.",
+        "i2": "Frontend dashboard charts move to a shared palette with dark mode.",
+        "i3": "Hiring update: two backend engineers join in January, onboarding owned by Kate.",
+    }
+
+    @staticmethod
+    def _tracker_service(tmp: str, items: list[dict[str, str]], kind: str = "issues") -> tuple[ArchitectOSService, _TrackerMCP, dict[str, Any]]:
+        service = ArchitectOSService(Path(tmp))
+        tracker = _TrackerMCP(items)
+        service.mcp_manager = tracker
+        source = service.create_source({
+            "project_id": "architectos", "kind": kind, "name": "Tracker",
+            "config": {"driver": "mcp", "adapter": "tracker", "mcp_server_id": "tracker", "tool_map": {"list": "list_items"}, "enabled": True},
+        })
+        return service, tracker, {"project_id": "architectos", "sources": [source["id"]], "limit": 0}
+
+    @staticmethod
+    def _live_nodes(service: ArchitectOSService, prefix: str = "Tracker: ") -> list[tuple[str, str, str, str]]:
+        """``(label, source ref, node id, text)`` of every active, not superseded node: a second copy of an item is its own row."""
+        return sorted(
+            (node.label, str(node.metadata.get("source_ref") or ""), node.id, node.text)
+            for node in service.repository.list_nodes()
+            if node.label.startswith(prefix) and node.status == "active" and not node.metadata.get("invalid_at")
+        )
+
     def test_direct_ingest_keeps_same_title_items_of_a_generic_mcp_source_apart(self) -> None:
-        bodies = {
-            "i1": "Payments team agreed to migrate the ledger service to Postgres.",
-            "i2": "Frontend dashboard charts move to a shared palette with dark mode.",
-        }
-
-        class TrackerMCP:
-            def call_tool(self, server_id, tool, arguments, timeout=None):
-                if tool != "list_items":
-                    raise MCPError(tool)
-                return {"items": [{"id": item_id, "title": "Weekly sync", "body": body} for item_id, body in bodies.items()]}
-
+        items = [{"id": item_id, "title": "Weekly sync", "body": body} for item_id, body in self.TRACKER_BODIES.items()]
         with tempfile.TemporaryDirectory() as tmp:
-            service = ArchitectOSService(Path(tmp))
-            service.mcp_manager = TrackerMCP()
-            source = service.create_source({
-                "project_id": "architectos", "kind": "issues", "name": "Tracker",
-                "config": {"driver": "mcp", "adapter": "tracker", "mcp_server_id": "tracker", "tool_map": {"list": "list_items"}, "enabled": True},
-            })
-            payload = {"project_id": "architectos", "sources": [source["id"]], "limit": 0}
-
-            def tracker_nodes() -> list[tuple[str, str, str]]:
-                # One row per node: a second copy of an item shows as its own row.
-                return sorted((node.metadata["source_ref"], node.id, node.text) for node in service.repository.list_nodes() if node.label == "Tracker: Weekly sync")
-
+            service, _, payload = self._tracker_service(tmp, items)
             first = service.ingest_memory(payload)
-            nodes = tracker_nodes()
+            nodes = self._live_nodes(service)
             service.ingest_memory(payload)
-            after = tracker_nodes()
-        self.assertEqual(first["direct_count"], 2)
-        self.assertEqual([item_id for item_id, _, _ in nodes], sorted(bodies))
-        for item_id, _, text in nodes:
-            self.assertIn(bodies[item_id], text)
+            after = self._live_nodes(service)
+        self.assertEqual(first["direct_count"], 3)
+        self.assertEqual([ref for _, ref, _, _ in nodes], sorted(self.TRACKER_BODIES))
+        for _, ref, _, text in nodes:
+            self.assertIn(self.TRACKER_BODIES[ref], text)
         # A re-run rewrites each item's own node: no copy appears beside it.
         self.assertEqual(after, nodes)
+
+    def test_direct_ingest_updates_an_edited_item_in_its_own_node(self) -> None:
+        for kind in ("issues", "docs"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                items = [{"id": item_id, "title": "Weekly sync", "body": self.TRACKER_BODIES[item_id]} for item_id in ("i1", "i2")]
+                service, tracker, payload = self._tracker_service(tmp, items, kind)
+                service.ingest_memory(payload)
+                first = self._live_nodes(service)
+                for body in ("Rollout is planned for the March release, owned by Olga.", "The vendor contract for observability tooling was cancelled."):
+                    tracker.items[1]["body"] = body
+                    service.ingest_memory(payload)
+                    nodes = self._live_nodes(service)
+                    self.assertEqual([ref for _, ref, _, _ in nodes], ["i1", "i2"])
+                if kind == "issues":
+                    # No origin key: the edit lands in the item's own node, under the same id.
+                    self.assertEqual(nodes[1][2], first[1][2])
+                    self.assertIn("observability tooling", nodes[1][3])
+
+    def test_direct_ingest_keeps_items_with_the_same_label_and_text_apart(self) -> None:
+        items = [{"id": f"i{n}", "title": "Weekly sync", "body": "Agenda: status round, blockers, next steps for the team."} for n in (1, 2, 3)]
+        for kind in ("issues", "docs"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                service, _, payload = self._tracker_service(tmp, items, kind)
+                service.ingest_memory(payload)
+                nodes = self._live_nodes(service)
+                for _ in range(2):
+                    service.ingest_memory(payload)
+                    self.assertEqual(self._live_nodes(service), nodes)
+                self.assertEqual([ref for _, ref, _, _ in nodes], ["i1", "i2", "i3"])
+
+    def test_direct_ingest_gives_no_twin_when_a_same_label_item_goes(self) -> None:
+        for how in ("archived", "deleted", "removed"):
+            with self.subTest(how=how), tempfile.TemporaryDirectory() as tmp:
+                items = [{"id": item_id, "title": "Weekly sync", "body": self.TRACKER_BODIES[item_id]} for item_id in ("i1", "i2")]
+                service, tracker, payload = self._tracker_service(tmp, items)
+                service.ingest_memory(payload)
+                kept = [row for row in self._live_nodes(service) if row[1] == "i2"]
+                gone = next(node for node in service.repository.list_nodes() if node.metadata.get("source_ref") == "i1")
+                if how == "removed":
+                    with service.repository._connect() as conn:
+                        conn.execute("DELETE FROM memory_nodes WHERE id = ?", (gone.id,))
+                else:
+                    gone.status = how
+                    service.repository.upsert_node(gone)
+                del tracker.items[0]
+                service.ingest_memory(payload)
+                self.assertEqual(self._live_nodes(service), kept)
+
+    def test_direct_ingest_adopts_a_node_an_earlier_writer_left_on_the_label_id(self) -> None:
+        # The writer before this fix stored every item on its plain label id; the last same-label item won.
+        items = [{"id": item_id, "title": "Weekly sync", "body": self.TRACKER_BODIES[item_id]} for item_id in ("i1", "i2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            service, _, payload = self._tracker_service(tmp, items)
+            with mock.patch.object(ArchitectOSService, "_source_item_id_salt", return_value=""):
+                service.ingest_memory(payload)
+            legacy = self._live_nodes(service)
+            service.ingest_memory(payload)
+            nodes = self._live_nodes(service)
+            service.ingest_memory(payload)
+            self.assertEqual(self._live_nodes(service), nodes)
+        self.assertEqual([ref for _, ref, _, _ in legacy], ["i2"])
+        self.assertEqual([ref for _, ref, _, _ in nodes], ["i1", "i2"])
+        self.assertIn(legacy[0], nodes)  # i2 keeps the node it held
+
+    def test_direct_ingest_of_items_without_ids_keeps_one_node_per_label(self) -> None:
+        ledger = {"title": "Ledger migration", "body": self.TRACKER_BODIES["i1"]}
+        palette = {"title": "Dashboard palette", "body": self.TRACKER_BODIES["i2"]}
+        hiring = {"title": "Hiring plan", "body": self.TRACKER_BODIES["i3"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            service, tracker, payload = self._tracker_service(tmp, [ledger, palette])
+            service.ingest_memory(payload)
+            before = self._live_nodes(service)
+            # A new record on top shifts every position; a position is not the item's identity.
+            tracker.items.insert(0, hiring)
+            service.ingest_memory(payload)
+            nodes = self._live_nodes(service)
+        self.assertEqual([(label, ref) for label, ref, _, _ in nodes], [("Tracker: Dashboard palette", ""), ("Tracker: Hiring plan", ""), ("Tracker: Ledger migration", "")])
+        self.assertTrue(set(before) <= set(nodes))
+        with tempfile.TemporaryDirectory() as tmp:
+            same_title = [{"title": "Weekly sync", "body": self.TRACKER_BODIES[item_id]} for item_id in ("i1", "i2")]
+            service, tracker, payload = self._tracker_service(tmp, same_title)
+            service.ingest_memory(payload)
+            tracker.items.reverse()
+            service.ingest_memory(payload)
+            # Without an id the label is the item, as before: one node, never one per position.
+            self.assertEqual(len(self._live_nodes(service)), 1)
+
+    def test_direct_ingest_of_http_json_rows_follows_row_ids_not_positions(self) -> None:
+        ledger = {"title": "Ledger migration", "body": self.TRACKER_BODIES["i1"]}
+        palette = {"title": "Dashboard palette", "body": self.TRACKER_BODIES["i2"]}
+        hiring = {"title": "Hiring plan", "body": self.TRACKER_BODIES["i3"]}
+        for kind, rows in (
+            ("issues", [ledger, palette]),
+            ("docs", [ledger, palette]),
+            ("issues", [{"id": "7", **ledger}, {"id": "8", "title": "Ledger migration", "body": self.TRACKER_BODIES["i2"]}]),
+        ):
+            with self.subTest(kind=kind, ids="id" in rows[0]), tempfile.TemporaryDirectory() as tmp:
+                feed = [dict(row) for row in rows]
+
+                def fake_request(http_cfg: dict[str, Any], max_bytes: int = 0) -> tuple[int, str, bytes, str]:
+                    return 200, "application/json", json.dumps(feed).encode("utf-8"), "https://tracker.example/api/items"
+
+                service = ArchitectOSService(Path(tmp))
+                source = service.create_source({
+                    "project_id": "architectos", "kind": kind, "name": "Feed",
+                    "config": {"driver": "http", "http": {"url": "https://tracker.example/api/items", "extract": {"mode": "json"}}, "enabled": True},
+                })
+                payload = {"project_id": "architectos", "sources": [source["id"]], "limit": 0}
+                with mock.patch("backend.architectos.source_remote._http_request", fake_request):
+                    service.ingest_memory(payload)
+                    before = self._live_nodes(service, "Feed: ")
+                    feed.insert(0, {"id": "9", **hiring} if "id" in rows[0] else dict(hiring))
+                    service.ingest_memory(payload)
+                    nodes = self._live_nodes(service, "Feed: ")
+                # Each row has its node: the new row is not taken for the one that sat at its position.
+                self.assertEqual(sorted(label for label, _, _, _ in nodes), sorted(f"Feed: {row['title']}" for row in feed))
+                self.assertTrue(set(before) <= set(nodes))
+                self.assertEqual(len([node for node in service.repository.list_nodes() if node.label.startswith("Feed: ") and node.status == "active"]), 3)
+                if "id" in rows[0]:
+                    self.assertEqual(sorted(ref.rsplit("#", 1)[-1] for _, ref, _, _ in nodes), ["7", "8", "9"])
 
     def test_memory_ingest_can_explicitly_create_review_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

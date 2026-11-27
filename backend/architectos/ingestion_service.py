@@ -374,7 +374,7 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             "direct memory write: project=%s candidates=%d existing_nodes=%d",
             project_id, len(candidates), len(nodes_snapshot or ()),
         )
-        stored_beside = 0
+        identities: Counter[str] = Counter()
         for candidate in candidates:
             scope = str(candidate.get("scope") or "project")
             metadata = self._promoted_candidate_metadata(candidate)
@@ -390,10 +390,10 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             label = str(candidate.get("label") or "AutoScan memory")
             text = str(candidate.get("text") or "")
             node_project = self._memory_project_id_for_scope(scope, project_id)
+            item_key = self._source_item_key(metadata)
             # The id check and the INSERT OR REPLACE hold one write lock (see add_memory).
             with self.repository.transaction():
-                # A revision's interface id already keeps it off its predecessor's id (as in promote).
-                id_salt = "" if interface_id is not None else self._source_item_id_salt(candidate, node_type, label, scope, node_project, text)
+                id_salt = self._source_item_id_salt(item_key, node_type, label, scope, node_project, interface_id)
                 node = self.repository.add_node(
                     node_type,
                     label,
@@ -406,9 +406,7 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                     source_id=source_id,
                     id_salt=id_salt,
                 )
-            if id_salt:
-                stored_beside += 1
-                _LOG.debug("direct memory write: candidate %s stored as %s beside another item under its label", candidate.get("id"), node.id)
+            identities["keyed" if id_salt else "adopted" if item_key else "unkeyed"] += 1
             node = self.memory_lifecycle.initialize_node(node, "autoscan_direct")
             nodes_snapshot.append(node)
             self.graph_auto_linker.link_node(
@@ -428,27 +426,39 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                     self._mark_related_facts_source_stale(superseded, node)
             written.append(node)
         _LOG.info(
-            "direct memory write done: project=%s written=%d stored_beside_same_label=%d in %.1fs",
-            project_id, len(written), stored_beside, time.monotonic() - started,
+            "direct memory write done: project=%s written=%d keyed=%d adopted=%d unkeyed=%d in %.1fs",
+            project_id, len(written), identities["keyed"], identities["adopted"], identities["unkeyed"], time.monotonic() - started,
         )
         return written
 
+    @staticmethod
+    def _source_item_key(metadata: dict[str, Any]) -> str:
+        """Stable identity of the source item a direct-written node holds: its origin key, else its source ref.
+
+        Empty when the source gives the item no id of its own: such an item is known by its label only.
+        """
+        return str(metadata.get("origin_key") or metadata.get("source_ref") or "").strip()
+
     def _source_item_id_salt(
-        self, candidate: dict[str, Any], node_type: str, label: str, scope: str, project_id: str | None, text: str
+        self, item_key: str, node_type: str, label: str, scope: str, project_id: str | None, interface_id: str | None
     ) -> str:
         """Id salt of a source item written straight to memory.
 
-        Node ids derive from type+scope+label, so two items under one label (recurring
-        meetings with one title) shared a node and the later one replaced the earlier.
-        The label id stays the item's own when it already holds this item (same
-        candidate id), so a re-ingest rewrites it in place; another item is stored
-        beside it by the rule an internal accept uses (``_label_collision_salt``).
-        Callers hold ``repository.transaction()`` around this and the write.
+        Node ids derive from type+scope+label, so items sharing a label (recurring
+        meetings with one title) shared a node and the later one replaced the
+        earlier. An item with a stable identity is stored on its label id salted
+        with that identity: its own node across runs whatever its text, its
+        position or its neighbours. A node an earlier writer left on the plain
+        label id stays the node of the item it holds. An item without identity
+        keeps the plain label id. Callers hold ``repository.transaction()``
+        around this and the write.
         """
-        holder = self.repository.get_node(self.repository.memory_node_id(node_type, label, scope, project_id))
-        if holder is not None and dict(holder.metadata or {}).get("candidate_id") == candidate.get("id"):
+        if not item_key:
             return ""
-        return self._label_collision_salt(node_type, label, scope, project_id, None, text)
+        holder = self.repository.get_node(self.repository.memory_node_id(node_type, label, scope, project_id, interface_id))
+        if holder is not None and self._source_item_key(dict(holder.metadata or {})) == item_key:
+            return ""
+        return f"source-item:{item_key}"
 
     NEAR_DUPLICATE_SIMILARITY = MemoryDedupGate.NEAR_DUPLICATE_SIMILARITY
 

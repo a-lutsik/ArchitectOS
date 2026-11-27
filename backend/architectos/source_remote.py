@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .files import TEXT_LIKE_EXTENSIONS, decode_text
 from .netutil import outbound_policy, validate_outbound_url
+from .source_mcp_generic import ID_FIELD_NAMES
 from .ssl_util import urlopen
 
 
@@ -196,7 +197,7 @@ def _field_value(item: Any, field: str) -> str:
 
 
 def extract_json_items(data: Any, extract: dict[str, Any] | None, *, max_items: int = 100) -> list[dict[str, str]]:
-    """Turn JSON payload into {label, text, ref} rows using extract mapping."""
+    """Turn JSON payload into {label, text, ref, id} rows using extract mapping."""
     extract = dict(extract or {})
     items_path = str(extract.get("items_path") or "").strip()
     label_field = str(extract.get("label_field") or "").strip()
@@ -220,6 +221,7 @@ def extract_json_items(data: Any, extract: dict[str, Any] | None, *, max_items: 
             "label": "value",
             "text": str(root).strip()[:12000],
             "ref": items_path or "value",
+            "id": "",
         }]
 
     out: list[dict[str, str]] = []
@@ -228,7 +230,7 @@ def extract_json_items(data: Any, extract: dict[str, Any] | None, *, max_items: 
             text = str(item).strip()
             if len(text) < 4:
                 continue
-            out.append({"label": f"item {index + 1}", "text": text[:12000], "ref": f"{items_path or 'item'}[{index}]"})
+            out.append({"label": f"item {index + 1}", "text": text[:12000], "ref": f"{items_path or 'item'}[{index}]", "id": ""})
             continue
         label = _field_value(item, label_field) if label_field else ""
         if not label:
@@ -254,7 +256,10 @@ def extract_json_items(data: Any, extract: dict[str, Any] | None, *, max_items: 
         out.append({
             "label": label[:140],
             "text": text[:12000],
+            # ``ref`` is the row's position (it keys the review card); ``id`` is the row's own id, the
+            # item's identity: empty when the row has none, since the position moves as rows are added.
             "ref": f"{items_path or 'item'}[{index}]",
+            "id": next((value for value in (_field_value(item, name) for name in ID_FIELD_NAMES) if value), ""),
         })
     return out
 
@@ -295,7 +300,7 @@ def _build_http_candidates_from_response(
                     "id": stable_id("candidate", project_id, source_id or "http", ref),
                     "project_id": project_id,
                     "source_type": kind,
-                    "source_ref": ref,
+                    "source_ref": f"{validated}#{row['id']}" if row["id"] else "",
                     "label": f"{source_name}: {row['label']}".strip(": ")[:180] if source_name else row["label"][:180],
                     "type": node_type,
                     "scope": "project",

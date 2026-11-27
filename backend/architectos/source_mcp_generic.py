@@ -102,8 +102,11 @@ def ingest_generic_mcp_candidates(
         if max_items and index >= max_items:
             break
         detailed = item
-        item_id = _first_value(item, ID_FIELD_NAMES) or f"item-{index}"
-        if get_tool and item_id and not str(item_id).startswith("item-"):
+        # The source's own id is the item's identity (source_ref); an item without one has
+        # none. Its position only keys the review card and stands in for a missing title.
+        item_id = _first_value(item, ID_FIELD_NAMES)
+        position_key = f"item-{index}"
+        if get_tool and item_id:
             try:
                 args = {"id": item_id}
                 if "meeting" in get_tool:
@@ -114,12 +117,12 @@ def ingest_generic_mcp_candidates(
                     detailed = {**item, **payloads[0]}
             except Exception:
                 pass
-        title = _first_value(detailed, ("title", "name", "summary")) or item_id
+        title = _first_value(detailed, ("title", "name", "summary")) or item_id or position_key
         text = _flatten_item_text(detailed)
         if len(text.strip()) < 4:
             continue
         candidates.append({
-            "id": stable_id("candidate", project_id, source_id, item_id),
+            "id": stable_id("candidate", project_id, source_id, item_id or position_key),
             "project_id": project_id,
             "source_type": kind,
             "source_ref": item_id,
