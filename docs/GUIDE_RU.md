@@ -108,10 +108,10 @@ Windows: `start-architectos.ps1` / `start-architectos-app.ps1`.
 1. Выберите язык (EN / RU / UK / HE) в **Settings**.
 2. **Projects** (в Workspace) — укажите корень проекта (скан / импорт файлов в память).
 3. **Memory** — поиск, избранное, граф Map/Galaxy, review queue (чипы **Ask** и **MCP**), inbox (`data/inbox`).
-4. **Ask** / **Workspace** — вопросы с опорой на память и выбранные файлы. Завершение диалога (**End**) пишет факты Ask в очередь.
+4. **Ask** / **Workspace** — вопросы с опорой на память и выбранные файлы. Завершение диалога (**End**) сохраняет факты Ask: в режиме захвата `auto` (по умолчанию) они сразу пишутся в память или отбрасываются (повтор, противоречие, низкая уверенность), запись можно отменить кнопкой в тосте; в режиме `review` они ждут в очереди.
 5. **Providers** — вставьте ключ модели в карточку и нажмите Test (Ollama, OpenAI, Anthropic, OpenRouter, CLI).
    Секреты пишутся в `.env.local`, не в базу и не в память.
-6. **Setup → Agent hooks** — хуки Cursor / Claude Code / Codex, чтобы факты из IDE шли в очередь как **MCP**.
+6. **Setup → Agent hooks** — хуки Cursor / Claude Code / Codex, чтобы факты из IDE сохранялись как **MCP** (по тому же режиму захвата).
 7. **Settings → Connections** — Azure DevOps (org + PAT).
    Там же — безопасность, embeddings retrieval, память Ask, авторескан.
 

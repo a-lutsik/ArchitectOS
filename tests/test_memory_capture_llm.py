@@ -74,9 +74,9 @@ class LlmExtractorTests(unittest.TestCase):
         self._enable_llm()
         self.service.update_settings({"memory_capture": {"extractor": "heuristic"}})
         heuristic = self.service.capture_memory_turn(TURN, project_id="architectos")
-        # Rules see a generic statement: project kind, below the auto threshold.
-        self.assertEqual(heuristic["auto_accepted"], [])
-        self.assertEqual(heuristic["queued"][0]["metadata"]["kind"], "project")
+        # Rules see a generic statement: project kind, above min_confidence, so it is written at once.
+        self.assertEqual(heuristic["queued"], [])
+        self.assertEqual(heuristic["auto_accepted"][0]["metadata"]["kind"], "project")
         self.service.update_settings({"memory_capture": {"extractor": "llm"}})
         reply = _reply([{
             "kind": "feedback", "type": "Constraint",

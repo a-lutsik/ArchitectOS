@@ -13,27 +13,47 @@ from __future__ import annotations
 
 import logging
 import math
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, TypeGuard
 
 from .adapters_base import is_local_memory_stub_text
-from .candidate_identity import candidate_origin_key
+from .candidate_identity import AUTO_CAPTURE_MODE, candidate_claim_key, candidate_origin_key
 from .chat_memory import (
     collapse_similar_facts,
     evaluate_chat_turn,
     facts_from_markdown_summary,
     infer_fact_subject,
 )
+from .ingestion_candidates import DedupTargetChanged
 from .mcp_server import MCP_BIND_FILENAME, read_mcp_bind_project_id
 from .memory_capture import annotate_fact, auto_threshold, filter_facts_for_policy
-from .memory_dedup import DedupDecision
+from .memory_dedup import replacement_allowed, source_hash
 from .models import MemoryNode, owned_by, stable_id, utc_now
+from .storage import sanitize_text
+from .storage_candidates import CandidateStatusChanged
 from .usage import estimate_tokens_from_text
 
 _LOG = logging.getLogger("architectos.service")
 AGENT_TURN_RETENTION_DAYS = 30
+# Pause before the next attempt after the 1st..4th failed auto-capture write; the 5th failure drops the atom.
+AUTO_CAPTURE_RETRY_MINUTES = (1, 5, 15, 60)
+# Auto-capture outcomes the capture stats count as saved, and the dropped ones per reason shown.
+AUTO_CAPTURE_SAVED_OUTCOMES = ("written", "beside", "folded")
+# Auto-capture closures that restate their target: a later one confirms the target's value.
+AUTO_CAPTURE_RESTATING_OUTCOMES = ("duplicate", "held")
+AUTO_CAPTURE_SKIP_REASONS = {
+    "duplicate": ("duplicate", "held", "claim_held"),
+    "conflict": ("conflict",),
+    "low_confidence": ("low_confidence",),
+    "other": ("type", "missing_source_ref", "stale", "write_failed"),
+}
+
+
+class UndoConflict(ValueError):
+    """An undo of a replacement that a later change built on: a later replacement (undo that one first) or a change of its node."""
 
 
 def nearest_rank(ordered: list[float], q: float) -> float:
@@ -138,7 +158,9 @@ class ChatSessionServiceMixin:
                 return {"chat": chat, "candidate": None, "skipped": True, "reason": "no_durable_facts", "summary": summary}
 
             facts = list(summary.get("facts") or [])
-            skip_ask_card = self._facts_already_captured_as_mcp(actual_project_id, facts)
+            # In auto the dedup gate drops what MCP already stored; skipping by origin would also skip
+            # a fact whose MCP node was replaced since.
+            skip_ask_card = policy["mode"] != AUTO_CAPTURE_MODE and self._facts_already_captured_as_mcp(actual_project_id, facts)
             saved = None
             atoms: list[dict[str, Any]] = []
             # mode=off: the session still closes with a context-only summary,
@@ -280,7 +302,7 @@ class ChatSessionServiceMixin:
         for text in keyed:
             origin = candidate_origin_key({
                 "source_type": "mcp",
-                "metadata": {"template": "mcp_turn_atom", "fact_key": text},
+                "metadata": {"template": "mcp_turn_atom", "fact_key": sanitize_text(text)[0]},
             })
             existing = self.repository.find_memory_candidate_by_origin(project_id, origin) if origin else None
             if existing and str(existing.get("source_type") or "") == "mcp":
@@ -303,13 +325,18 @@ class ChatSessionServiceMixin:
     ) -> list[dict[str, Any]]:
         """One candidate per durable fact, not one blob for the whole chat.
 
-        The capture policy decides whether each atom is written at once
-        (``mode=auto``) or waits in the Review Queue (``mode=review``).
+        The capture policy decides whether each atom is written or dropped at
+        once (``mode=auto``) or waits in the Review Queue (``mode=review``). In
+        ``auto`` every fact reaches the dedup gate: similar facts of one turn are
+        not collapsed first (a negation or a changed value is another fact).
         """
         policy = self.memory_capture_settings()
         if policy["mode"] == "off":
             return []
-        facts = collapse_similar_facts(filter_facts_for_policy(list(facts or []), policy), limit=12)
+        auto = policy["mode"] == AUTO_CAPTURE_MODE
+        facts = filter_facts_for_policy(list(facts or []), policy)
+        if not auto:
+            facts = collapse_similar_facts(facts, limit=12)
         saved_atoms: list[dict[str, Any]] = []
         origin = "mcp" if source_type == "mcp" else "session_keeper"
         from_mcp = source_type == "mcp"
@@ -327,7 +354,8 @@ class ChatSessionServiceMixin:
             label_seed = fact_text[:72]
             fact_subject = str(fact.get("subject") or "").strip() or infer_fact_subject(fact_text)
             candidate = {
-                "id": stable_id("candidate", project_id, id_kind, chat_id, str(revision), fact_text[:240]),
+                # The whole statement: two facts of one turn that share a long opening are two candidates.
+                "id": stable_id("candidate", project_id, id_kind, chat_id, str(revision), fact_text),
                 "project_id": project_id,
                 "source_type": source_type,
                 "source_ref": chat_id,
@@ -341,15 +369,18 @@ class ChatSessionServiceMixin:
                     "template": template,
                     "source": origin,
                     "source_type": source_type,
-                    "fact_key": fact_text[:240],
+                    # The whole statement, redacted as the candidate text is (metadata is stored as given).
+                    "fact_key": sanitize_text(fact_text)[0],
                     "fact_source": fact.get("source") or "session",
                     "kind": fact.get("kind") or "project",
-                    "evidence": fact.get("evidence") or fact_text[:240],
+                    # Redacted before the cut: a secret cut in two keeps a prefix too short to be redacted.
+                    "evidence": sanitize_text(str(fact.get("evidence") or fact_text))[0][:240],
                     "capture_signals": list(fact.get("signals") or []),
                     "trigger": trigger,
                     "session_revision": revision,
                     "chat_memory_mode": mode,
                     **({"fact_subject": fact_subject} if fact_subject else {}),
+                    **({"capture_mode": AUTO_CAPTURE_MODE} if auto else {}),
                 },
             }
             prepared = self.ingestion_engine.prepare_candidates(project_id, [candidate], 1)
@@ -359,8 +390,8 @@ class ChatSessionServiceMixin:
             if not saved:
                 continue
             promoted = self._maybe_auto_accept_chat_candidate(saved, policy, caller_project_id=caller_project_id)
-            if promoted:
-                saved = self.repository.get_memory_candidate(str(saved.get("id") or "")) or saved
+            # Written, dropped or left for review: the stored row tells (auto-accept may also have closed it).
+            saved = self.repository.get_memory_candidate(str(saved.get("id") or "")) or saved
             if self._auto_saved(promoted):
                 self._record_keeper_event(
                     project_id,
@@ -376,7 +407,7 @@ class ChatSessionServiceMixin:
                         "template": str((saved.get("metadata") or {}).get("template") or "chat_session_atom"),
                     },
                 )
-            elif not promoted:
+            elif str(saved.get("status") or "") == "candidate" and not self._waits_for_retry(saved):
                 self._record_keeper_event(
                     project_id,
                     chat_id,
@@ -415,7 +446,8 @@ class ChatSessionServiceMixin:
         """Finalize idle chat sessions so memory candidates are created after the conversation ends.
 
         Also replays agent-hook captures spooled while the app was closed: at
-        start and on every sweep (see ``hook_maintenance``).
+        start and on every sweep (see ``hook_maintenance``), and retries the
+        auto-capture writes that are due (``retry_auto_capture``).
         """
         self.hook_maintenance()
         if self._chat_session_stop.wait(initial_delay_s):
@@ -425,6 +457,10 @@ class ChatSessionServiceMixin:
                 self._finalize_idle_chat_sessions()
             except Exception as exc:  # noqa: BLE001 - background worker must not crash the app
                 _LOG.warning("chat session idle sweep failed: %s", exc)
+            try:
+                self.retry_auto_capture()
+            except Exception as exc:  # noqa: BLE001 - background worker must not crash the app
+                _LOG.warning("auto capture retry sweep failed: %s", exc)
             self.hook_maintenance()
             if self._chat_session_stop.wait(interval_s):
                 return
@@ -513,7 +549,9 @@ class ChatSessionServiceMixin:
             )
             if extraction.get("extractor") == "llm":
                 unique_facts = llm_facts
-        facts = collapse_similar_facts(unique_facts, limit=12)
+        # In auto every fact atom reaches the dedup gate: a negation or a changed value is not collapsed away.
+        auto = policy.get("mode") == AUTO_CAPTURE_MODE
+        facts = unique_facts[:12] if auto else collapse_similar_facts(unique_facts, limit=12)
         decisions = list(dict.fromkeys(decisions))[:8]
 
         previous_summaries = [
@@ -571,7 +609,7 @@ class ChatSessionServiceMixin:
                     continue
                 seen_facts.add(key)
                 facts.append(extra)
-            facts = collapse_similar_facts(facts, limit=12)
+            facts = facts[:12] if auto else collapse_similar_facts(facts, limit=12)
 
         if llm_summary and "NO_DURABLE_FACTS" in llm_summary.upper() and not facts and not decisions:
             return {"text": "No durable project facts found in this chat session.", "has_facts": False, "facts": [], "type": "Lesson", "confidence": 0.4}
@@ -676,43 +714,125 @@ class ChatSessionServiceMixin:
     CHAT_AUTO_ACCEPT_TEMPLATES = {"chat_session_atom", "chat_fact_keeper", "mcp_turn_atom"}
 
     def undo_auto_capture(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Take back a fact the ``auto`` policy wrote: archive the node, reject the candidate."""
+        """Take back what the ``auto`` policy wrote for one candidate, in one transaction.
+
+        - written (or beside): the node is archived;
+        - replaced: the SUPERSEDES edge is removed, the replaced node is the live
+          fact again and the new one is archived; only the latest replacement of a
+          chain may be undone (``UndoConflict`` names the later candidate);
+        - folded: the merge is reverted on the stored node (text, hits, type),
+          which stays active; refused when the node was edited since.
+
+        The ids on the candidate are data: they must name this candidate's own
+        nodes, edge and event, owned by the project the capture ran under (the
+        candidate's project for an unbound capture), or the undo is refused
+        (ValueError) and nothing changes. The candidate ends ``rejected`` with
+        outcome ``undone`` through the compare-and-swap; a second undo answers
+        ``already_undone`` and changes nothing.
+        """
         candidate_id = str(payload.get("candidate_id") or "").strip()
-        candidate = self.repository.get_memory_candidate(candidate_id) if candidate_id else None
-        if not candidate:
-            raise ValueError("memory candidate not found")
-        meta = dict(candidate.get("metadata") or {})
-        if not meta.get("auto_accepted") or candidate.get("status") != "promoted":
-            raise ValueError("candidate was not auto-captured")
-        node = self.repository.get_node(str(candidate.get("promoted_node_id") or ""))
-        # The project the auto-accept ran under (None: unbound capture, which may change any node).
-        caller_project_id = meta.get("auto_accepted_by") or None
-        if node is not None and node.status == "active" and not owned_by(node, caller_project_id):
-            # A fold into a node the candidate's project does not own: never archive it.
-            _LOG.info("undo of candidate %s leaves node %s (author=%s) outside project=%s", candidate_id, node.id, node.author_project_id, caller_project_id)
-        elif node is not None and node.status == "active":
-            node.status = "archived"
-            node.metadata["archived_at"] = utc_now()
-            node.metadata["archived_reason"] = "auto_capture_undo"
-            node = self.repository.upsert_node(node)
-            try:
-                self.repository.record_memory_event(node.id, "archived", actor="ui", details={"reason": "auto_capture_undo", "candidate_id": candidate_id})
-            except Exception as exc:  # history is best-effort
-                _LOG.warning("undo event skipped: %s", exc)
-        candidate["status"] = "rejected"
-        candidate["rejected_at"] = utc_now()
-        candidate["reject_reason"] = "auto capture undone"
-        candidate["metadata"] = {**meta, "auto_capture_undone": True}
-        candidate = self.repository.update_memory_candidate(candidate)
+        with self.repository.transaction():
+            candidate = self.repository.get_memory_candidate(candidate_id) if candidate_id else None
+            if not candidate:
+                raise ValueError("memory candidate not found")
+            meta = dict(candidate.get("metadata") or {})
+            record = dict(meta.get("auto_capture") or {})
+            node = self.repository.get_node(str(candidate.get("promoted_node_id") or ""))
+            if record.get("outcome") == "undone" or meta.get("auto_capture_undone"):
+                return {"candidate": candidate, "memory": node.to_dict() if node else None, "already_undone": True}
+            if not meta.get("auto_accepted") or candidate.get("status") != "promoted":
+                raise ValueError("candidate was not auto-captured")
+            owner = str(meta.get("auto_accepted_by") or candidate.get("project_id") or "architectos")
+            if node is None or not owned_by(node, owner):
+                raise ValueError(f"memory node of candidate {candidate_id} is not owned by project {owner}")
+            # A row from before the outcome record: dedup_merged means it folded into a node that existed before.
+            outcome = str(record.get("outcome") or ("folded" if meta.get("dedup_merged") else "written"))
+            if outcome == "replaced":
+                node = self._undo_auto_replacement(candidate, node, owner)
+            elif outcome == "folded":
+                node = self._undo_auto_fold(candidate, node)
+            elif node.status == "active":
+                node = self._archive_auto_captured(node, candidate_id)
+            candidate = self.repository.transition_memory_candidate({
+                **candidate,
+                "status": "rejected",
+                "rejected_at": utc_now(),
+                "reject_reason": "auto capture undone",
+                "metadata": {**meta, "auto_capture_undone": True, "auto_capture": {**record, "outcome": "undone", "undone": outcome}},
+            }, expected="promoted")
+        _LOG.info("auto capture candidate=%s project=%s undone (%s) node=%s", candidate_id, candidate.get("project_id"), outcome, node.id)
         self._record_keeper_event(
             str(candidate.get("project_id") or "architectos"),
             str(candidate.get("source_ref") or ""),
             "session_keeper",
             "undone",
             f"Undid auto-captured fact: {candidate.get('label')}",
-            {"candidate_id": candidate_id, "node_id": getattr(node, "id", "")},
+            {"candidate_id": candidate_id, "node_id": node.id, "outcome": outcome},
         )
-        return {"candidate": candidate, "memory": node.to_dict() if node else None}
+        return {"candidate": candidate, "memory": node.to_dict(), "already_undone": False}
+
+    def _archive_auto_captured(self, node: MemoryNode, candidate_id: str) -> MemoryNode:
+        node.status = "archived"
+        node.metadata["archived_at"] = utc_now()
+        node.metadata["archived_reason"] = "auto_capture_undo"
+        node = self.repository.upsert_node(node)
+        self.repository.record_memory_event(node.id, "archived", actor="ui", details={"reason": "auto_capture_undo", "candidate_id": candidate_id})
+        return node
+
+    def _undo_auto_replacement(self, candidate: dict[str, Any], node: MemoryNode, owner: str) -> MemoryNode:
+        """Restore the node ``node`` replaced and archive ``node`` (inside the undo transaction)."""
+        candidate_id = str(candidate.get("id") or "")
+        later_id = str(node.metadata.get("superseded_by") or "")
+        if later_id:
+            later = self.repository.get_node(later_id)
+            later_candidate = str((later.metadata if later else {}).get("candidate_id") or later_id)
+            raise UndoConflict(f"undo the later replacement first: candidate {later_candidate}")
+        meta = dict(candidate.get("metadata") or {})
+        replaced = dict(meta.get("auto_replaced") or {})
+        if node.status != "active" or source_hash(str(node.label or ""), str(node.text or "")) != meta.get("auto_replaced_hash"):
+            # A fold into it, a person's edit, a merge or an archive since: archiving it would lose that change.
+            raise UndoConflict(f"memory node {node.id} changed since the replacement ({node.status}); it is not undone")
+        old = self.repository.get_node(str(replaced.get("old_id") or ""))
+        edge = next((item for item in self.repository.list_edges_touching([node.id]) if item.id == replaced.get("edge_id")), None)
+        if (
+            old is None
+            or edge is None
+            or edge.type != "SUPERSEDES"
+            or edge.source != node.id
+            or edge.target != old.id
+            or not owned_by(old, owner)
+            or old.metadata.get("superseded_by") != node.id
+        ):
+            raise ValueError(f"replacement of candidate {candidate_id} does not match its nodes and edge")
+        self.repository.delete_edge(edge.id)
+        old.metadata = {key: value for key, value in old.metadata.items() if key not in {"invalid_at", "superseded_by"}}
+        self.repository.upsert_node(old)
+        self.repository.record_memory_event(old.id, "unsuperseded", actor="ui", details={"superseded_by": node.id, "edge_id": edge.id, "candidate_id": candidate_id})
+        return self._archive_auto_captured(node, candidate_id)
+
+    def _undo_auto_fold(self, candidate: dict[str, Any], node: MemoryNode) -> MemoryNode:
+        """Revert the fold of ``candidate`` into ``node``; the node stays (inside the undo transaction)."""
+        candidate_id = str(candidate.get("id") or "")
+        event_id = str(dict(candidate.get("metadata") or {}).get("auto_fold_event_id") or "")
+        event = self.repository.get_memory_event(event_id) if event_id else None
+        details = dict((event or {}).get("details") or {})
+        meta = dict(node.metadata or {})
+        undone = list(meta.get("dedup_undone") or [])
+        if (
+            event is None
+            or event.get("event_type") != "dedup"
+            or details.get("action") not in {"enrich", "duplicate"}
+            or event.get("node_id") != node.id
+            or details.get("candidate_id") != candidate_id
+            or event_id in undone
+        ):
+            raise ValueError(f"fold of candidate {candidate_id} does not match its node and event")
+        self._revert_fold(node, meta, details)
+        meta["dedup_undone"] = [*undone, event_id]
+        node.metadata = meta
+        node = self.repository.upsert_node(node)
+        self.repository.record_memory_event(node.id, "dedup_undo", actor="ui", details={"event_id": event_id, "action": details.get("action"), "candidate_id": candidate_id})
+        return node
 
     def memory_capture_stats(self, days: int = 7, project_id: str | None = None) -> dict[str, Any]:
         """Counters behind the capture setting: what the policy did lately."""
@@ -723,6 +843,7 @@ class ChatSessionServiceMixin:
         responses = [turn for turn in turns if turn["turn"] != "prompt"]
         # Only a pack with hits can be injected; an empty one keeps the hook silent.
         packed = [turn["pack_tokens"] for turn in prompts if turn["hits"]]
+        outcomes = self.repository.count_auto_capture_outcomes_since(since, project_id)
         return {
             "days": int(days),
             "auto_saved": int(counts.get("auto_accepted", 0)),
@@ -731,6 +852,14 @@ class ChatSessionServiceMixin:
             "skipped": int(counts.get("skipped", 0)),
             "llm_calls": int(counts.get("llm_ok", 0)),
             "llm_fallbacks": int(counts.get("llm_fallback", 0)),
+            # What auto capture did with each atom, read from the candidate rows (retrying: waiting now).
+            "auto_capture": {
+                "saved": sum(outcomes.get(outcome, 0) for outcome in AUTO_CAPTURE_SAVED_OUTCOMES),
+                "replaced": outcomes.get("replaced", 0),
+                "skipped": {reason: sum(outcomes.get(outcome, 0) for outcome in group) for reason, group in AUTO_CAPTURE_SKIP_REASONS.items()},
+                "undone": outcomes.get("undone", 0),
+                "retrying": outcomes.get("retry", 0),
+            },
             # Prompt turns pay for retrieval before the answer; response turns
             # (Stop / afterAgentResponse) only capture, so their latency is apart.
             "agent_turns": {
@@ -861,7 +990,7 @@ class ChatSessionServiceMixin:
                 id_kind="mcp_turn_atom",
                 caller_project_id=caller_project_id,
             )
-        queued = [item for item in atoms if str(item.get("status") or "") == "candidate"]
+        queued = [item for item in atoms if str(item.get("status") or "") == "candidate" and not self._waits_for_retry(item)]
         accepted = [item for item in atoms if str(item.get("status") or "") == "promoted"]
         finished = time.perf_counter()
         context_timing = packed.get("timing") or {}
@@ -955,51 +1084,34 @@ class ChatSessionServiceMixin:
         settings: dict[str, Any] | None = None,
         *,
         caller_project_id: str | None = None,
+        refresh_duplicates: bool = True,
     ) -> dict[str, Any] | None:
-        """Write an extracted fact at once when the capture policy is ``auto``.
+        """Write or drop an extracted fact atom at once when the capture policy is ``auto``.
 
-        Requires a fact template, source_ref and confidence ≥
-        ``memory_capture.min_confidence``. Duplicates, revisions (value
-        updates) and near-duplicates/conflicts found by the dedup gate stay in
-        review whatever the mode. The promoted node has
-        metadata.auto_accepted=True so ``undo_auto_capture`` can reverse it.
+        Only fact atoms (``CHAT_AUTO_ACCEPT_TEMPLATES``); other cards stay in
+        review. An atom never waits: without a source_ref, below ``min_confidence``
+        or of a type outside ``CHAT_AUTO_ACCEPT_TYPES`` it is dropped, otherwise the dedup
+        gate decides (``_write_auto_capture``). A dropped atom is a ``rejected``
+        candidate whose ``metadata.auto_capture`` records ``outcome``, ``reason`` and
+        ``target_id``. Returns the promote result when memory was written, else None.
+        A written node has metadata.auto_accepted=True so ``undo_auto_capture`` can
+        reverse it. ``refresh_duplicates=False`` leaves the duplicate flags of the
+        project's open cards to the caller (a pass refreshes them once at its end).
         """
         policy = settings if settings and "mode" in settings else self.memory_capture_settings()
         if policy.get("mode") != "auto":
             return None
         if not candidate or str(candidate.get("status") or "candidate") != "candidate":
             return None
-        meta_in = dict(candidate.get("metadata") or {})
-        kind = str(meta_in.get("kind") or "project")
-        if float(candidate.get("confidence") or 0.0) < auto_threshold(policy, kind, list(meta_in.get("capture_signals") or [])):
-            return None
-        if not str(candidate.get("source_ref") or "").strip():
-            return None
-        if str(candidate.get("type") or "") not in self.CHAT_AUTO_ACCEPT_TYPES:
-            return None
         meta = dict(candidate.get("metadata") or {})
         if str(meta.get("template") or "") not in self.CHAT_AUTO_ACCEPT_TEMPLATES:
             return None
-        if meta.get("duplicate"):
-            return None
-        if meta.get("revision"):
-            # Human fact updates stay in Review for explicit accept → SUPERSEDES.
-            return None
-        blocked, held, decision = self._auto_accept_verdict(candidate, caller_project_id)
-        if held is not None:
-            # Another project already stored this fact: nothing to write or to review.
-            return self._hold_memory_candidate(candidate, held)
-        if blocked:
-            return None
-        candidate["metadata"] = {**meta, "auto_accepted": True, "auto_accepted_by": caller_project_id}
-        self.repository.update_memory_candidate(candidate)
         candidate_id = str(candidate.get("id") or "")
         try:
-            return self.promote_memory_candidate(
-                candidate_id,
-                caller_project_id=caller_project_id,
-                gate_decision=(decision, None) if decision is not None else None,
-            )
+            return self._auto_capture_outcome(candidate, policy, caller_project_id, refresh_duplicates=refresh_duplicates)
+        except CandidateStatusChanged:
+            _LOG.info("auto capture of candidate %s: decided by another path, nothing written", candidate_id)
+            return None
         except Exception as exc:  # noqa: BLE001 - auto-accept must never break the chat turn
             current = self.repository.get_memory_candidate(candidate_id) or candidate
             if str(current.get("status") or "") == "promoted":
@@ -1007,62 +1119,269 @@ class ChatSessionServiceMixin:
                 _LOG.warning("chat auto-accept of %s wrote node %s, then failed: %s", candidate_id, current.get("promoted_node_id"), exc)
                 node = self.repository.get_node(str(current.get("promoted_node_id") or ""))
                 return {"candidate": current, "memory": node.to_dict() if node else None}
-            _LOG.warning("chat auto-accept failed for %s, left in review: %s", candidate_id, exc)
-            current["metadata"] = {
-                key: value for key, value in dict(current.get("metadata") or {}).items()
-                if key not in {"auto_accepted", "auto_accepted_by"}
-            }
-            self.repository.update_memory_candidate(current)
+            try:
+                self._schedule_auto_capture_retry(current, exc)
+            except Exception as retry_exc:  # noqa: BLE001 - the turn goes on; the atom stays a plain candidate
+                _LOG.error("auto capture of candidate %s failed (%s) and its retry could not be scheduled: %s", candidate_id, type(exc).__name__, retry_exc)
             return None
+
+    def _auto_capture_outcome(
+        self, candidate: dict[str, Any], policy: dict[str, Any], caller_project_id: str | None, *, refresh_duplicates: bool = True
+    ) -> dict[str, Any] | None:
+        """Drop the atom without a source turn, below ``min_confidence`` or of a type auto capture does not write, else let the gate decide."""
+        meta = dict(candidate.get("metadata") or {})
+        if not str(candidate.get("source_ref") or "").strip():
+            return self._close_auto_capture(candidate, "missing_source_ref", "the atom names no turn it came from")
+        confidence = float(candidate.get("confidence") or 0.0)
+        threshold = auto_threshold(policy, str(meta.get("kind") or "project"))
+        if confidence < threshold:
+            return self._close_auto_capture(candidate, "low_confidence", f"confidence {confidence:.2f} is below min_confidence {threshold:.2f}")
+        node_type = str(candidate.get("type") or "")
+        if node_type not in self.CHAT_AUTO_ACCEPT_TYPES:
+            return self._close_auto_capture(candidate, "type", f"type {node_type or 'none'} is not captured automatically")
+        # A retried or queued row is judged after its capture: an undo, a reject or a duplicate closure since then holds its claim.
+        holder = self.repository.claim_holder(str(candidate.get("project_id") or "architectos"), candidate_claim_key(candidate))
+        if holder is not None:
+            self._close_auto_capture(candidate, "claim_held", f"the claim is held by candidate {holder.get('id')}")
+            return None
+        try:
+            return self._write_auto_capture(candidate, caller_project_id, refresh_duplicates=refresh_duplicates)
+        except DedupTargetChanged:
+            # Another writer changed the node the gate judged: judge once more, never fall back to writing beside it.
+            _LOG.info("auto capture of candidate %s: target changed, re-running the gate once", candidate.get("id"))
+            return self._write_auto_capture(candidate, caller_project_id, refresh_duplicates=refresh_duplicates)
+
+    @staticmethod
+    def _auto_capture_now() -> datetime:
+        """The clock of the auto-capture retry (aware UTC)."""
+        return datetime.now(timezone.utc)
+
+    def _schedule_auto_capture_retry(self, candidate: dict[str, Any], exc: Exception) -> None:
+        """Keep an atom whose write failed for a later attempt, hidden from the Review Queue.
+
+        The candidate stays ``candidate`` with ``metadata.auto_capture = {state: "retry",
+        attempts, last_error, next_at}``; the failed turn is attempt 1 and the pauses
+        after attempts 1..4 are ``AUTO_CAPTURE_RETRY_MINUTES``. The 5th failure drops
+        the atom as ``write_failed``. ``last_error`` is the exception type and message.
+        """
+        candidate_id = str(candidate.get("id") or "")
+        state = dict(dict(candidate.get("metadata") or {}).get("auto_capture") or {})
+        attempts = int(state.get("attempts") or 0) + 1 if state.get("state") == "retry" else 1
+        error = f"{type(exc).__name__}: {exc}"[:300]
+        project_id = str(candidate.get("project_id") or "architectos")
+        chat_id = str(candidate.get("source_ref") or "")
+        if attempts > len(AUTO_CAPTURE_RETRY_MINUTES):
+            _LOG.error("auto capture of candidate %s failed %d times, dropped as write_failed: %s", candidate_id, attempts, error)
+            self._close_auto_capture(candidate, "write_failed", error)
+            self._record_keeper_event(
+                project_id, chat_id, "session_keeper", "dropped_write_failed", f"Dropped session fact after {attempts} failed writes: {candidate.get('label')}",
+                {"candidate_id": candidate_id, "attempts": attempts, "error": error},
+            )
+            return
+        next_at = self._auto_capture_now() + timedelta(minutes=AUTO_CAPTURE_RETRY_MINUTES[attempts - 1])
+        retry = {"state": "retry", "attempts": attempts, "last_error": error, "next_at": next_at.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        try:
+            self.repository.transition_memory_candidate(
+                {**candidate, "metadata": {**dict(candidate.get("metadata") or {}), "auto_capture": retry}}, expected="candidate",
+            )
+        except CandidateStatusChanged:
+            _LOG.info("auto capture of candidate %s: decided by another path, no retry scheduled", candidate_id)
+            return
+        _LOG.warning("auto capture of candidate %s failed (attempt %d), retry at %s: %s", candidate_id, attempts, retry["next_at"], error)
+        self._record_keeper_event(
+            project_id, chat_id, "session_keeper", "retry_scheduled", f"Session fact write failed, retry scheduled: {candidate.get('label')}",
+            {"candidate_id": candidate_id, "attempts": attempts, "next_at": retry["next_at"]},
+        )
+
+    def retry_auto_capture(self, limit: int = 50) -> dict[str, int]:
+        """Retry the auto-capture atoms whose ``next_at`` is due (``_chat_session_idle_loop`` runs this).
+
+        The mode and each row are read again before the row is retried: a switch out of
+        ``auto`` mid-cycle releases the rows still waiting to Review (here or in the
+        process that switched), and those are never decided by the auto rules.
+        """
+        policy = self.memory_capture_settings()
+        if policy.get("mode") != AUTO_CAPTURE_MODE:
+            # Rows another process left waiting when it switched the mode.
+            self.release_auto_capture_retries(str(policy.get("mode")))
+            return {"due": 0, "written": 0}
+        due = self.repository.list_auto_capture_retries(self._auto_capture_now().strftime("%Y-%m-%dT%H:%M:%SZ"), limit)
+        written = 0
+        for listed in due:
+            policy = self.memory_capture_settings()
+            if policy.get("mode") != AUTO_CAPTURE_MODE:
+                _LOG.info("auto capture retry stopped: memory_capture.mode is %s", policy.get("mode"))
+                self.release_auto_capture_retries(str(policy.get("mode")))
+                break
+            candidate = self.repository.get_memory_candidate(str(listed.get("id") or ""))
+            if candidate is None or not self._waits_for_retry(candidate):
+                _LOG.info("auto capture retry of candidate %s skipped: released to review or decided since it was listed", listed.get("id"))
+                continue
+            # The capture's caller is not kept: the candidate's own project is the effective caller.
+            promoted = self._maybe_auto_accept_chat_candidate(candidate, policy, caller_project_id=str(candidate.get("project_id") or "") or None)
+            if self._auto_saved(promoted):
+                written += 1
+                self._record_keeper_event(
+                    str(candidate.get("project_id") or "architectos"),
+                    str(candidate.get("source_ref") or ""),
+                    "session_keeper",
+                    "auto_accepted",
+                    f"Auto-accepted session fact on retry: {candidate.get('label')}",
+                    {"candidate_id": candidate.get("id"), "node_id": (promoted.get("memory") or {}).get("id"), "trigger": "retry"},
+                )
+        if due:
+            _LOG.info("auto capture retry: due=%d written=%d", len(due), written)
+        return {"due": len(due), "written": written}
+
+    def release_auto_capture_retries(self, mode: str) -> int:
+        """Outside ``auto`` no retry runs: rows waiting for one become plain Review cards."""
+        released = self.repository.release_auto_capture_retries()
+        if released:
+            _LOG.info("auto capture retry: memory_capture.mode=%s, %d row(s) waiting for a retry released to review", mode, released)
+        return released
+
+    def _write_auto_capture(
+        self, candidate: dict[str, Any], caller_project_id: str | None, *, refresh_duplicates: bool = True
+    ) -> dict[str, Any] | None:
+        """Apply the dedup gate verdict for one auto-capture atom.
+
+        Ownership is judged for the caller project or, for an unbound capture, the
+        candidate's own project. A repeat (zero edit, or judged a duplicate) is
+        dropped: ``duplicate`` when the caller owns the stored node, ``held`` when
+        another project does. A contradiction is dropped as ``conflict``. A value
+        ``update`` of the caller's own head replaces it only when
+        ``replacement_allowed``; otherwise, like an update of a node the caller
+        does not own, the fact is written beside it with ``possible_duplicate_of``.
+        ``enrich`` folds into the caller's node; anything else is written, flagged
+        when a close neighbour exists.
+        """
+        owner = caller_project_id or str(candidate.get("project_id") or "architectos")
+        meta = dict(candidate.get("metadata") or {})
+        scope = str(candidate.get("scope") or "project")
+        text = str(candidate.get("text") or "")
+        decision, held = self._gate_decision(
+            str(candidate.get("label") or ""), text, str(candidate.get("type") or "Lesson"), scope,
+            self._memory_project_id_for_scope(scope, candidate.get("project_id")), owner,
+        )
+        if held is not None:
+            return self._close_auto_capture(candidate, "held", "already stored by another project", held.id, held_by=held.id)
+        suggested = str(decision.details.get("suggested_action") or "")
+        verdict = suggested or decision.action
+        target_id = decision.target_id or decision.near_id
+        target = self.repository.get_node(target_id) if target_id else None
+        reason = str(decision.details.get("suggested_reason") or decision.reason)
+        if verdict == "duplicate":
+            outcome = "duplicate" if target is None or owned_by(target, owner) else "held"
+            return self._close_auto_capture(candidate, outcome, reason, target_id)
+        if verdict == "conflict":
+            return self._close_auto_capture(candidate, "conflict", reason, target_id)
+        outcome = "written"
+        if decision.action in {"update", "enrich"} and target is not None:
+            target_meta = dict(target.metadata or {})
+            same_turn = (
+                str(target_meta.get("source_ref") or "") == str(candidate.get("source_ref") or "")
+                and int(target_meta.get("session_revision") or 0) == int(meta.get("session_revision") or 0)
+            )
+            head = not target_meta.get("invalid_at") and not target_meta.get("superseded_by")
+            if decision.action == "update" and not (head and replacement_allowed(text, str(target.text or ""), same_turn=same_turn)):
+                decision = self._dedup_suggestion(decision)
+                outcome = "beside"
+            elif decision.action == "update" and self._captured_after(target, candidate):
+                # A retried or queued row would replace a value a later turn wrote: that value stays.
+                self._close_auto_capture(candidate, "stale", "the head states a value captured after this one", target_id)
+                return None
+            else:
+                outcome = "replaced" if decision.action == "update" else "folded"
+        elif decision.near_id and (suggested or decision.near_score >= self.memory_dedup.NEAR_DUPLICATE_SIMILARITY):
+            outcome = "beside"
+        record = {"outcome": outcome, "reason": reason, **({"target_id": target_id} if target_id and outcome != "written" else {})}
+        written = self.promote_memory_candidate(
+            str(candidate.get("id") or ""),
+            caller_project_id=caller_project_id,
+            gate_decision=(decision, None),
+            auto_capture=record,
+            refresh_duplicates=refresh_duplicates,
+        )
+        _LOG.info(
+            "auto capture candidate=%s project=%s caller=%s outcome=%s node=%s target=%s",
+            candidate.get("id"), candidate.get("project_id"), caller_project_id, outcome,
+            (written.get("memory") or {}).get("id"), record.get("target_id", ""),
+        )
+        return written
+
+    def _captured_after(self, node: MemoryNode, candidate: dict[str, Any]) -> bool:
+        """Whether ``node``'s value was last confirmed after ``candidate`` was captured.
+
+        Its confirmations: the row its own candidate came from (else its write), a row
+        of any project that restated it (closed as its ``duplicate`` or ``held``, or
+        accepted by folding into it, in Review too) and a fold no candidate row stands
+        behind (``memory_add``) at its event's time. Rows count by capture time: a card
+        accepted or a queued row decided today is still the turn it came from. Only
+        what was decided on this write of the node counts: an id written anew over its
+        archived or deleted node does not inherit that node's confirmations.
+        """
+        candidate_id = str(candidate.get("id") or "")
+        source_id = str(node.metadata.get("candidate_id") or "")
+        order = self.repository.candidate_capture_order([candidate_id, source_id])
+        mine = order.get(candidate_id)
+        if mine is None:
+            return False
+        written = str(node.created_at or "")
+        undone = set(node.metadata.get("dedup_undone") or [])
+        folds = [
+            (str(event["timestamp"]), 0)
+            for event in self.repository.list_memory_events_of_type(node.id, "dedup")
+            if str(event["timestamp"]) >= written
+            and event["id"] not in undone
+            and event["details"].get("action") in {"duplicate", "enrich"}
+            and event["actor"] != "memory_candidate"
+            and not event["details"].get("candidate_id")
+        ]
+        restated = self.repository.restatement_capture_order(node.id, AUTO_CAPTURE_RESTATING_OUTCOMES, written)
+        return max([order.get(source_id, (written, 0)), *restated.values(), *folds]) > mine
+
+    def _close_auto_capture(
+        self, candidate: dict[str, Any], outcome: str, reason: str, target_id: str = "", *, held_by: str = ""
+    ) -> None:
+        """Drop an auto-capture atom: ``rejected`` with its ``metadata.auto_capture`` record, nothing written.
+
+        ``held_by`` names a node another project owns that states this very fact
+        (``dedup_held_by``, as a held Review accept records it).
+        """
+        record = {"outcome": outcome, "reason": reason, **({"target_id": target_id} if target_id else {})}
+        closed = {
+            **candidate,
+            "status": "rejected",
+            "rejected_at": utc_now(),
+            "reject_reason": f"auto capture: {outcome}",
+            "metadata": {
+                **dict(candidate.get("metadata") or {}),
+                "auto_capture": record,
+                **({"dedup_held_by": held_by} if held_by else {}),
+            },
+        }
+        try:
+            self.repository.transition_memory_candidate(closed, expected="candidate")
+        except CandidateStatusChanged:
+            _LOG.info("auto capture of candidate %s: decided by another path, not dropped as %s", candidate.get("id"), outcome)
+            return None
+        _LOG.info(
+            "auto capture candidate=%s project=%s outcome=%s target=%s: dropped",
+            candidate.get("id"), candidate.get("project_id"), outcome, target_id,
+        )
+        return None
+
+    @staticmethod
+    def _waits_for_retry(candidate: dict[str, Any]) -> bool:
+        """An auto-capture atom whose write failed and waits for ``retry_auto_capture`` (not a Review card)."""
+        return dict(dict(candidate.get("metadata") or {}).get("auto_capture") or {}).get("state") == "retry"
 
     @staticmethod
     def _auto_saved(promoted: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
-        """Whether auto-accept wrote memory: a held candidate is answered too, but rejected."""
+        """Whether auto-accept wrote memory (its candidate is ``promoted``)."""
         if not promoted or not promoted.get("memory"):
             return False
         return str((promoted.get("candidate") or {}).get("status") or "") == "promoted"
-
-    def _auto_accept_near_duplicate(self, candidate: dict[str, Any], caller_project_id: str | None = None) -> bool:
-        """Block auto-write when the atom restates or nearly restates an existing node."""
-        return self._auto_accept_verdict(candidate, caller_project_id)[0]
-
-    def _auto_accept_verdict(
-        self, candidate: dict[str, Any], caller_project_id: str | None
-    ) -> tuple[bool, MemoryNode | None, DedupDecision | None]:
-        """``(blocked, held, decision)`` of the gate for an auto-accept candidate.
-
-        ``blocked`` keeps the atom in review; ``held`` is a node another project
-        owns that already states this very fact (only with a caller project): the
-        atom is then neither written nor queued. ``decision`` (when the gate ran)
-        is handed to promote so the atom is classified once.
-        """
-        meta = dict(candidate.get("metadata") or {})
-        if meta.get("revision"):
-            # Revisions must promote as a new node + SUPERSEDES, not be blocked as near-dups.
-            return False, None, None
-        scope = str(candidate.get("scope") or "project")
-        try:
-            decision, held = self._gate_decision(
-                str(candidate.get("label") or ""),
-                str(candidate.get("text") or ""),
-                str(candidate.get("type") or "Lesson"),
-                scope,
-                self._memory_project_id_for_scope(scope, candidate.get("project_id")),
-                caller_project_id,
-                allow_llm=False,
-            )
-        except Exception:  # noqa: BLE001 - never fail a chat/MCP turn on dedup
-            return False, None, None
-        if held is not None:
-            return True, held, decision
-        # Duplicates, enrichments, value updates and contradictions stay in
-        # review: a person (not an auto-accepted chat turn) decides whether the
-        # stored fact changed. So do suggestions and close (lexical or semantic)
-        # neighbours.
-        if decision.action != "new" or decision.details.get("suggested_action"):
-            return True, None, decision
-        near = bool(decision.near_id) and decision.near_score >= self.memory_dedup.NEAR_DUPLICATE_SIMILARITY
-        return near, None, decision
 
     def _capture_favorite_message_candidate(self, project_id: str, chat_id: str, message_index: int, user_text: str, assistant_text: str) -> dict[str, Any] | None:
         # Explicit ★ save always creates a candidate (opt-in), but still prefer facts when possible.
@@ -1181,16 +1500,20 @@ class ChatSessionServiceMixin:
         prepared = self.ingestion_engine.prepare_candidates(project_id, [candidate], 1)
         return self.repository.upsert_memory_candidate(prepared[0]) if prepared else None
 
-    def _record_keeper_event(self, project_id: str, chat_id: str, kind: str, status: str, message: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self.repository.add_keeper_event({
-            "project_id": project_id,
-            "chat_id": chat_id,
-            "kind": kind,
-            "status": status,
-            "message": message,
-            "metadata": dict(metadata or {}),
-            "created_at": utc_now(),
-        })
+    def _record_keeper_event(self, project_id: str, chat_id: str, kind: str, status: str, message: str, metadata: dict[str, Any] | None = None) -> None:
+        """Audit and stats only: a store that cannot take the event never fails the write it follows."""
+        try:
+            self.repository.add_keeper_event({
+                "project_id": project_id,
+                "chat_id": chat_id,
+                "kind": kind,
+                "status": status,
+                "message": message,
+                "metadata": dict(metadata or {}),
+                "created_at": utc_now(),
+            })
+        except sqlite3.Error as exc:
+            _LOG.warning("keeper event %s/%s of project %s (chat %s) not recorded: %s", kind, status, project_id, chat_id, exc)
 
     def _compact_turn_line(self, user_text: str, assistant_text: str) -> str:
         user = " ".join(str(user_text or "").split())[:180]

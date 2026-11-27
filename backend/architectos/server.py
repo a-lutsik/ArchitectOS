@@ -12,6 +12,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
+from .chat_session_service import UndoConflict
 from .config import ACCESS_LOG, DEFAULT_HOST, DEFAULT_PORT
 from .paths import resolve_frontend_root, resolve_project_root
 from .service import ArchitectOSService
@@ -183,6 +184,9 @@ class ArchitectOSHandler(SimpleHTTPRequestHandler):
             super().log_message(format, *args)
 
     def _error(self, exc: Exception) -> None:
+        if isinstance(exc, UndoConflict):
+            self._json({"error": str(exc), "type": exc.__class__.__name__}, HTTPStatus.CONFLICT)
+            return
         if isinstance(exc, ValueError):
             self._json({"error": str(exc), "type": exc.__class__.__name__}, HTTPStatus.BAD_REQUEST)
             return
@@ -508,6 +512,11 @@ class ArchitectOSHandler(SimpleHTTPRequestHandler):
 
     def _post_memory_capture_undo(self, match: re.Match[str], query: dict[str, list[str]], payload: dict[str, Any]) -> None:
         self._json(self.get_service().undo_auto_capture(payload))
+
+    def _post_memory_capture_reprocess(self, match: re.Match[str], query: dict[str, list[str]], payload: dict[str, Any]) -> None:
+        # Only an explicit false applies; any other body gets the plan.
+        result = self.get_service().reprocess_capture_queue(dry_run=payload.get("dry_run") is not False)
+        self._json(result, HTTPStatus.CONFLICT if result["status"] in {"mode_not_auto", "busy", "stopped"} else HTTPStatus.OK)
 
     def _get_memory_index_status(self, match: re.Match[str], query: dict[str, list[str]], payload: dict[str, Any]) -> None:
         self._json(self.get_service().memory_index_status(
@@ -861,6 +870,7 @@ ROUTES: list[tuple[str, re.Pattern[str], RouteHandler]] = [
     ("POST", re.compile(r"^/api/memory/dedup/reindex$"), ArchitectOSHandler._post_memory_dedup_reindex),
     ("POST", re.compile(r"^/api/memory/compact$"), ArchitectOSHandler._post_memory_compact),
     ("POST", re.compile(r"^/api/memory/capture/undo$"), ArchitectOSHandler._post_memory_capture_undo),
+    ("POST", re.compile(r"^/api/memory/capture/reprocess$"), ArchitectOSHandler._post_memory_capture_reprocess),
     ("POST", re.compile(r"^/api/memory/duplicates/resolve$"), ArchitectOSHandler._post_memory_duplicates_resolve),
     ("POST", re.compile(r"^/api/security/preview$"), ArchitectOSHandler._post_security_preview),
     ("POST", re.compile(r"^/api/ops/backup$"), ArchitectOSHandler._post_ops_backup),

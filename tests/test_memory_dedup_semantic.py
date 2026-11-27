@@ -201,17 +201,38 @@ class SemanticDedupTests(unittest.TestCase):
         self.assertEqual(current["mode"], "auto")
         self.assertEqual(current["semantic_flag_score"], 1.0)
 
-    def test_chat_auto_accept_holds_semantic_and_suggested_facts(self) -> None:
+    def _capture(self, chat: str, text: str) -> None:
+        self.service._enqueue_session_fact_atoms(  # noqa: SLF001 - the seam Ask and MCP turns share
+            "architectos", chat, 1,
+            [{"text": text, "type": "Decision", "kind": "project", "confidence": 0.9, "source": "user_statement"}],
+            mode="strict", trigger="test", caller_project_id="architectos",
+        )
+
+    def _atom_nodes(self) -> list[Any]:
+        return [node for node in self.repo.list_nodes() if node.metadata.get("template") == "chat_session_atom"]
+
+    def test_chat_auto_accept_writes_a_semantic_neighbour_flagged_without_the_judge(self) -> None:
         base = self._add("Хранилище", "Данные лежат в SQLite")
-        candidate = {
-            "label": "БД", "text": "Проект держит всё в локальной базе", "type": "Decision",
-            "scope": "project", "project_id": "architectos", "metadata": {},
-        }
         with self._semantic({base["id"]: 0.9}):
-            self.assertTrue(self.service._auto_accept_near_duplicate(candidate))
+            self._capture("chat-1", "Проект держит всё в локальной базе")
+        written = self._atom_nodes()
+        self.assertEqual(len(written), 1, "no judge: an ambiguous neighbour is written, not held back")
+        self.assertEqual(written[0].metadata.get("possible_duplicate_of"), base["id"])
+        self.assertEqual(self.repo.get_node(base["id"]).status, "active")
+        self.assertEqual(self.repo.list_memory_candidates("architectos", "candidate", 50), [], "nothing waits for review")
+
+    def test_chat_auto_accept_in_suggest_mode_neither_folds_nor_replaces_and_accounts_for_the_fact(self) -> None:
+        self._capture("chat-1", "Данные лежат в локальной базе SQLite")
+        base = self._atom_nodes()[0]
         self._settings(mode="suggest")
-        repeat = dict(candidate, label="Хранилище", text="Данные лежат в SQLite")
-        self.assertTrue(self.service._auto_accept_near_duplicate(repeat))
+        self._capture("chat-2", "Данные лежат в локальной базе SQLite")
+        nodes = self._atom_nodes()
+        self.assertEqual(self.repo.get_node(base.id).text, base.text, "suggest mode never rewrites a stored fact")
+        self.assertTrue(all(node.status == "active" and not node.metadata.get("invalid_at") for node in nodes))
+        beside = [node for node in nodes if node.id != base.id]
+        closed = self.repo.list_memory_candidates("architectos", "rejected", 50)
+        self.assertEqual(len(beside) + len(closed), 1, "the restatement is written beside the old fact or closed with a reason, never lost")
+        self.assertEqual(self.repo.list_memory_candidates("architectos", "candidate", 50), [], "nothing waits for review")
 
     def test_promote_in_suggest_mode_does_not_fold(self) -> None:
         existing = self._add("Архитектура", "Сервер и UI работают локально")

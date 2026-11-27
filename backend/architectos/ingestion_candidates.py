@@ -11,10 +11,15 @@ import threading
 from typing import Any
 
 from .candidate_identity import candidate_origin_key
-from .memory_dedup import DedupDecision
+from .memory_dedup import DedupDecision, source_hash
 from .models import MemoryNode, owned_by, utc_now
+from .storage import sanitize_payload
 
 _LOG = logging.getLogger(__name__)
+
+
+class DedupTargetChanged(RuntimeError):
+    """What the gate judged for an auto capture changed before the write: its target, or a twin was written."""
 
 
 class IngestionCandidatesMixin:
@@ -50,6 +55,7 @@ class IngestionCandidatesMixin:
             source_type=source,
             duplicate=duplicate_filter,
             revision=revision_filter,
+            hide_retry=True,
         )
         candidates = self.repository.list_memory_candidates(
             project_id,
@@ -59,11 +65,12 @@ class IngestionCandidatesMixin:
             source_type=source,
             duplicate=duplicate_filter,
             revision=revision_filter,
+            hide_retry=True,
         )
         # Source options follow the current Show filter (not the selected Source),
         # so the dropdown lists every source that can appear under Needs review / etc.
         sources = self.repository.list_memory_candidate_sources(
-            project_id, status, duplicate=duplicate_filter
+            project_id, status, duplicate=duplicate_filter, hide_retry=True
         )
         if not sources and candidates:
             # Defensive fallback if the column/json aggregate returned nothing.
@@ -97,6 +104,7 @@ class IngestionCandidatesMixin:
         refresh_duplicates: bool = True,
         caller_project_id: str | None = None,
         gate_decision: tuple[DedupDecision, MemoryNode | None] | None = None,
+        auto_capture: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Write a reviewed candidate as a memory node.
 
@@ -104,6 +112,14 @@ class IngestionCandidatesMixin:
         batch and auto-accept pass the candidate's project; internal ingestion
         passes none): the node records it as its author. ``gate_decision`` is a
         ``_gate_decision`` result already taken for this candidate (auto-accept).
+
+        ``auto_capture`` is the outcome record of an ``auto`` capture write (see
+        ``_maybe_auto_accept_chat_candidate``): the candidate must still be
+        ``candidate``, and the gate decision is applied as taken, an ``update``
+        retiring its target. The node, its SUPERSEDES edge or fold, and the
+        candidate's status change commit in one transaction; a target that is no
+        longer the head the gate judged raises ``DedupTargetChanged``, a candidate
+        decided by another path ``CandidateStatusChanged``, and nothing is written.
         """
         candidate = self.repository.get_memory_candidate(candidate_id)
         if not candidate:
@@ -112,10 +128,21 @@ class IngestionCandidatesMixin:
         if candidate.get("status") == "promoted" and candidate.get("promoted_node_id"):
             node = self.repository.get_node(str(candidate["promoted_node_id"]))
             return {"candidate": candidate, "memory": node.to_dict() if node else None}
+        expected = "candidate" if auto_capture is not None else str(candidate.get("status") or "candidate")
+        if auto_capture is not None:
+            candidate["metadata"] = {
+                **dict(candidate.get("metadata") or {}),
+                "auto_accepted": True, "auto_accepted_by": caller_project_id, "auto_capture": auto_capture,
+            }
+        # The project whose nodes an auto capture may retire or fold into: an unbound capture owns its candidate's.
+        owner = caller_project_id or str(candidate.get("project_id") or "architectos")
+        # An auto-captured node is authored by that owner, so the same project may replace it later.
+        author = owner if auto_capture is not None else caller_project_id
         node_type = str(payload.get("type") or candidate.get("type") or "Lesson")
         created_at = utc_now()
         cand_meta = dict(candidate.get("metadata") or {})
-        is_revision = bool(cand_meta.get("revision"))
+        # Auto capture judges a value change in the gate; a revision mark is only a hint there.
+        is_revision = bool(cand_meta.get("revision")) and auto_capture is None
         revision_of = str(cand_meta.get("revision_of") or "").strip()
         content_hash = str(cand_meta.get("content_hash") or "").strip()
         # Revisions must not collide with the predecessor's stable label-based id.
@@ -140,26 +167,35 @@ class IngestionCandidatesMixin:
             if held is not None:
                 return self._hold_memory_candidate(candidate, held, refresh_duplicates=refresh_duplicates)
             holder = self.repository.get_node(decision.target_id) if decision.action in {"duplicate", "enrich"} else None
-            if holder is not None and holder.status == "active":
-                folded = self._fold_into_existing(
-                    holder,
-                    {
-                        "label": node_label, "text": node_text, "type": node_type, "scope": node_scope,
-                        "project_id": node_project, "confidence": confidence,
-                        "source": "memory_candidate", "source_type": candidate.get("source_type") or "",
-                    },
-                    decision,
-                    caller_project_id,
-                )
-                candidate["status"] = "promoted"
-                candidate["promoted_node_id"] = holder.id
-                candidate["promoted_at"] = utc_now()
-                candidate["metadata"] = {**dict(candidate.get("metadata") or {}), "dedup_merged": True}
-                candidate = self.repository.update_memory_candidate(candidate)
+            # An auto-capture fold never falls back to a new node: a changed target re-runs the gate.
+            if (holder is not None and holder.status == "active") or (auto_capture is not None and decision.action == "enrich"):
+                with self.repository.transaction():
+                    if auto_capture is not None:
+                        holder = self._locked_dedup_target(decision, owner)
+                    folded = self._fold_into_existing(
+                        holder,
+                        {
+                            "label": node_label, "text": node_text, "type": node_type, "scope": node_scope,
+                            "project_id": node_project, "confidence": confidence,
+                            "source": "memory_candidate", "source_type": candidate.get("source_type") or "",
+                        },
+                        decision,
+                        caller_project_id,
+                        candidate_id=candidate_id if auto_capture is not None else "",
+                    )
+                    candidate["status"] = "promoted"
+                    candidate["promoted_node_id"] = holder.id
+                    candidate["promoted_at"] = utc_now()
+                    candidate["metadata"] = {
+                        **dict(candidate.get("metadata") or {}),
+                        "dedup_merged": True,
+                        **({"auto_fold_event_id": folded["dedup"]["event_id"]} if auto_capture is not None else {}),
+                    }
+                    candidate = self.repository.transition_memory_candidate(candidate, expected=expected)
                 if refresh_duplicates:
                     self._schedule_candidate_duplicate_refresh(candidate)
                 return {"candidate": candidate, "memory": folded}
-            if not decision.details.get("suggested_action"):
+            if auto_capture is None and not decision.details.get("suggested_action"):
                 # Value updates and contradictions are linked by revisions, not by an accept.
                 decision = DedupDecision()
         metadata = self.memory_lifecycle.seed_metadata(
@@ -169,13 +205,17 @@ class IngestionCandidatesMixin:
             source="promoted_candidate",
             label=str(payload.get("label") or candidate.get("label") or ""),
         )
-        # The id check and the INSERT OR REPLACE hold one write lock (see add_memory).
+        # The id check, the INSERT OR REPLACE, the dedup relation and the candidate's status
+        # hold one write lock (see add_memory): they commit together or not at all.
         # With an interface id (revisions, explicit payload) the gate is skipped: the caller's
         # own node at that id is rewritten in place, a node it does not own never is.
         with self.repository.transaction():
-            if caller_project_id is not None:
+            replaced = self._locked_dedup_target(decision, owner) if auto_capture is not None and decision.action == "update" else None
+            if auto_capture is not None and self.memory_dedup_settings()["mode"] != "off":
+                self._refuse_written_twin(node_label, node_text, node_type, node_scope, node_project, owner)
+            if author is not None:
                 id_salt = self._caller_id_salt(
-                    node_type, node_label, node_scope, node_project, interface_id, node_text, caller_project_id,
+                    node_type, node_label, node_scope, node_project, interface_id, node_text, author,
                     replace_own=interface_id is not None,
                 )
             elif interface_id is not None:
@@ -192,34 +232,100 @@ class IngestionCandidatesMixin:
                 confidence,
                 metadata,
                 id_salt=id_salt,
-                author_project_id=caller_project_id,
+                author_project_id=author,
             )
+            if replaced is not None:
+                node, edge_id = self._supersede_in_transaction(node, replaced, decision, candidate_id)
+                candidate["metadata"] = {
+                    **dict(candidate.get("metadata") or {}),
+                    "auto_replaced": {"old_id": replaced.id, "edge_id": edge_id},
+                    # The new node as written: its undo is refused once anything changed it.
+                    "auto_replaced_hash": source_hash(node.label, node.text),
+                }
+            elif decision.near_id:
+                # Stored beside a close node, one the caller does not own or mode=suggest: flag it for review.
+                node, _ = self._apply_dedup_relation(node, decision, {"source": "memory_candidate"}, author)
+            superseded = None
+            if is_revision and revision_of and revision_of != node.id:
+                node, superseded = self._apply_revision_supersede(node, revision_of, candidate, caller_project_id)
+            candidate["status"] = "promoted"
+            candidate["promoted_node_id"] = node.id
+            candidate["promoted_at"] = utc_now()
+            candidate = self.repository.transition_memory_candidate(candidate, expected=expected)
         # Lifecycle already seeded — initialize_node is a no-op write skip.
         node = self.memory_lifecycle.initialize_node(node, "promoted_candidate")
-        if decision.near_id:
-            # Stored beside a node the caller does not own (or mode=suggest): flag it for review.
-            node, _ = self._apply_dedup_relation(node, decision, {"source": "memory_candidate"}, caller_project_id)
         if nodes_snapshot is not None:
             nodes_snapshot.append(node)
-        self.graph_auto_linker.link_node(
-            node,
-            str(candidate.get("project_id") or "architectos"),
-            hub_cache=hub_cache,
-            existing_edge_ids=existing_edge_ids,
-            nodes_snapshot=nodes_snapshot,
-            project_root_cache=project_root_cache,
-        )
-        self._link_azure_boards_relations(node, candidate, by_work_item=by_work_item)
-        self._link_chat_session_relations(node, candidate)
-        if is_revision and revision_of and revision_of != node.id:
-            node = self._apply_revision_supersede(node, revision_of, candidate, caller_project_id)
-        candidate["status"] = "promoted"
-        candidate["promoted_node_id"] = node.id
-        candidate["promoted_at"] = utc_now()
-        candidate = self.repository.update_memory_candidate(candidate)
+        try:
+            self.graph_auto_linker.link_node(
+                node,
+                str(candidate.get("project_id") or "architectos"),
+                hub_cache=hub_cache,
+                existing_edge_ids=existing_edge_ids,
+                nodes_snapshot=nodes_snapshot,
+                project_root_cache=project_root_cache,
+            )
+            self._link_azure_boards_relations(node, candidate, by_work_item=by_work_item)
+            self._link_chat_session_relations(node, candidate)
+            if superseded is not None:
+                self._mark_related_facts_source_stale(superseded, node, caller_project_id)
+        except Exception as exc:  # noqa: BLE001 - derived links; the node, its supersede and the status are committed
+            _LOG.warning("links of node %s (candidate %s) skipped after the accept: %s", node.id, candidate_id, exc)
         if refresh_duplicates:
             self._schedule_candidate_duplicate_refresh(candidate)
         return {"candidate": candidate, "memory": node.to_dict()}
+
+    def _locked_dedup_target(self, decision: DedupDecision, owner: str) -> MemoryNode:
+        """Re-read, inside the write transaction, the node an auto capture replaces or folds into.
+
+        It must still be the active head ``owner`` owns, with the text the gate judged
+        (``decision.target_hash``); otherwise ``DedupTargetChanged`` rolls the write back.
+        """
+        target = self.repository.get_node(decision.target_id)
+        meta = dict(target.metadata or {}) if target is not None else {}
+        if (
+            target is None
+            or target.status != "active"
+            or not owned_by(target, owner)
+            or meta.get("invalid_at")
+            or meta.get("superseded_by")
+            or source_hash(str(target.label or ""), str(target.text or "")) != decision.target_hash
+        ):
+            _LOG.info("dedup %s target %s changed since the gate judged it (project=%s); write rolled back", decision.action, decision.target_id, owner)
+            raise DedupTargetChanged(decision.target_id)
+        return target
+
+    def _refuse_written_twin(self, label: str, text: str, node_type: str, scope: str, project_id: str | None, owner: str) -> None:
+        """Inside the write transaction: an owned live atom stating this very fact means a concurrent capture wrote it.
+
+        ``DedupTargetChanged`` rolls the write back; the gate, run again, drops the atom as its duplicate.
+        """
+        twins = [
+            node_id for node_id in self.memory_dedup.same_statement_ids(label, text, node_type, scope, project_id)
+            if (twin := self.repository.get_node(node_id)) is not None and owned_by(twin, owner)
+        ]
+        if twins:
+            _LOG.info("auto capture found node %s with the same statement written since the gate (project=%s); write rolled back", twins[0], owner)
+            raise DedupTargetChanged(twins[0])
+
+    def _supersede_in_transaction(
+        self, node: MemoryNode, old: MemoryNode, decision: DedupDecision, candidate_id: str
+    ) -> tuple[MemoryNode, str]:
+        """``node`` replaces ``old``: SUPERSEDES edge, ``old`` retired, dedup event; returns ``(node, edge id)``.
+
+        Runs in the caller's transaction, nothing best-effort.
+        """
+        edge = self.repository.add_edge(node.id, old.id, "SUPERSEDES", node.scope, 0.9)
+        old.metadata = {**dict(old.metadata or {}), "invalid_at": node.created_at, "superseded_by": node.id}
+        self.repository.upsert_node(old)
+        node.metadata = {**dict(node.metadata or {}), "dedup_action": "update", "supersedes": old.id}
+        node = self.repository.upsert_node(node)
+        self.repository.record_memory_event(old.id, "superseded", details={"superseded_by": node.id, "invalid_at": node.created_at})
+        self.repository.record_memory_event(
+            node.id, "dedup", actor="memory_candidate", details={**decision.to_dict(), "edge_id": edge.id, "candidate_id": candidate_id},
+        )
+        _LOG.info("node %s supersedes %s (candidate %s, edge %s)", node.id, old.id, candidate_id, edge.id)
+        return node, edge.id
 
     def _hold_memory_candidate(
         self, candidate: dict[str, Any], held: MemoryNode, *, refresh_duplicates: bool = True
@@ -229,11 +335,12 @@ class IngestionCandidatesMixin:
         ``dedup_held_by`` names that node; ``promoted_node_id`` stays empty, so
         ``undo_auto_capture`` never archives it.
         """
+        expected = str(candidate.get("status") or "candidate")
         candidate["status"] = "rejected"
         candidate["rejected_at"] = utc_now()
         candidate["reject_reason"] = "already stored by another project"
         candidate["metadata"] = {**dict(candidate.get("metadata") or {}), "dedup_held_by": held.id}
-        candidate = self.repository.update_memory_candidate(candidate)
+        candidate = self.repository.transition_memory_candidate(candidate, expected=expected)
         _LOG.info(
             "memory candidate %s of project=%s held by node %s (author=%s)",
             candidate.get("id"), candidate.get("project_id"), held.id, held.author_project_id,
@@ -244,17 +351,18 @@ class IngestionCandidatesMixin:
 
     def _apply_revision_supersede(
         self, new_node: Any, old_id: str, candidate: dict[str, Any], caller_project_id: str | None = None
-    ) -> Any:
+    ) -> tuple[Any, Any]:
         """Link new revision → old via SUPERSEDES and stamp invalid_at on the predecessor.
 
         Under ``caller_project_id`` a predecessor the project does not own is left
         as is, like a gate ``update`` of it: the new revision is flagged
         ``possible_duplicate_of`` it with an ``update`` suggestion for review.
-        Returns the new node.
+        Returns the new node and the superseded one (None when nothing was
+        superseded); the caller marks the facts about the old one stale.
         """
         old = self.repository.get_node(old_id)
         if not old:
-            return new_node
+            return new_node, None
         if not owned_by(old, caller_project_id):
             _LOG.warning(
                 "revision %s of node %s (project=%s author=%s) not owned by project=%s: not superseded, flagged for review",
@@ -265,7 +373,7 @@ class IngestionCandidatesMixin:
                 reason="revision of a node not owned by the caller project",
             ))
             new_node, _ = self._apply_dedup_relation(new_node, suggestion, {"source": "memory_candidate"}, caller_project_id)
-            return new_node
+            return new_node, None
         try:
             self.create_graph_edge({
                 "source": new_node.id,
@@ -286,8 +394,7 @@ class IngestionCandidatesMixin:
                 meta["superseded_by"] = new_node.id
                 old.metadata = meta
                 self.repository.upsert_node(old)
-        self._mark_related_facts_source_stale(old, new_node, caller_project_id)
-        return new_node
+        return new_node, old
 
     def _mark_related_facts_source_stale(self, old_node: Any, new_node: Any, caller_project_id: str | None = None) -> None:
         """Downrank Lesson/Decision nodes that reference the revised code path (not auto-SUPERSEDES).
@@ -385,6 +492,9 @@ class IngestionCandidatesMixin:
         ):
             if meta.get(key) not in (None, "", [], {}):
                 payload[key] = meta[key]
+        if "evidence" in payload:
+            # Rows queued before their evidence was redacted still hold the raw statement.
+            payload["evidence"] = sanitize_payload(payload["evidence"])[0]
         return payload
 
     def _link_chat_session_relations(self, node, candidate: dict[str, Any]) -> None:
@@ -451,10 +561,11 @@ class IngestionCandidatesMixin:
         candidate = self.repository.get_memory_candidate(candidate_id)
         if not candidate:
             raise ValueError("memory candidate not found")
+        expected = str(candidate.get("status") or "candidate")
         candidate["status"] = "rejected"
         candidate["rejected_at"] = utc_now()
         candidate["reject_reason"] = str((payload or {}).get("reason") or "")
-        updated = self.repository.update_memory_candidate(candidate)
+        updated = self.repository.transition_memory_candidate(candidate, expected=expected)
         if refresh_duplicates:
             self._schedule_candidate_duplicate_refresh(updated)
         return {"candidate": updated}
@@ -542,6 +653,7 @@ class IngestionCandidatesMixin:
             source_type=source_type,
             duplicate=list_duplicate,
             duplicate_kind=duplicate_kind,
+            hide_retry=True,  # a row waiting for its auto-capture retry is the retry loop's, never a batch's
         )
         selected: list[dict[str, Any]] = []
         for candidate in candidates:

@@ -100,9 +100,13 @@ is unbound, pick a project first — do not call `memory_turn` / `memory_search`
 `memory_add` until then. Still use `memory_search` / `memory_get` to narrow;
 `memory_add` for an explicit lesson; `memory_feedback` to rate hits. Facts from
 `memory_turn` follow the memory capture policy (`memory_capture.mode`: `auto` writes
-them at once, `review` queues them for 7 days, `off` keeps only explicit `memory_add`);
+them at once or drops repeats, contradictions and low-confidence facts, never queuing
+them; `review` queues them for 7 days; `off` keeps only explicit `memory_add`);
 the result reports `capture_mode`, `auto_accepted` and `queued`. Cards carry source
 **MCP** (not Ask). The same durable fact from an Ask dialog is not queued twice.
+Restart the MCP server after upgrading ArchitectOS: a server still running the old
+code keeps capturing by the old rules and writing dedup index rows of the old version.
+Writes that failed for a technical reason are retried by the desktop app only.
 
 ### Exposed resources (management views)
 

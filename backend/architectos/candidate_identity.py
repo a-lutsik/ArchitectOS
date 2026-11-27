@@ -6,6 +6,7 @@ the text, title, or commit list changed.
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 STICKY_SOURCE_TYPES = {
@@ -41,8 +42,45 @@ FACT_ATOM_TEMPLATES = frozenset({
 })
 
 
+AUTO_CAPTURE_MODE = "auto"
+# Auto-capture closures that hold a claim: the same claim is not judged again while the target stays active.
+AUTO_CAPTURE_HOLDING_OUTCOMES = frozenset({"duplicate", "held"})
+# Auto-capture closures that are no verdict on the claim: they never keep a later capture of it out.
+AUTO_CAPTURE_OPEN_OUTCOMES = frozenset({"low_confidence", "conflict", "type", "missing_source_ref", "write_failed", "stale"})
+
+
+# The header a chat/MCP fact atom's text starts with; the statement follows it.
+CHAT_FACT_BOILERPLATE_PREFIXES = (
+    "Durable fact extracted from a finished chat (not a full transcript).",
+    "Durable fact extracted from Ask (not a full transcript).",
+    "Durable fact captured from an MCP agent turn (not a full transcript).",
+    "Durable fact extracted from chat (not a full transcript).",
+)
+
+
 def _normalize_fact_ident(value: str) -> str:
-    return " ".join(str(value or "").split()).strip().lower()[:240]
+    return " ".join(str(value or "").split()).strip().lower()
+
+
+def auto_capture_outcome(candidate: dict[str, Any] | None) -> str:
+    """Outcome the ``auto`` capture policy recorded on a candidate (``metadata.auto_capture``), or ""."""
+    return str(dict(dict((candidate or {}).get("metadata") or {}).get("auto_capture") or {}).get("outcome") or "")
+
+
+def candidate_claim_key(candidate: dict[str, Any] | None) -> str:
+    """Identity of the claim a fact atom states, whatever subject files it; "" otherwise.
+
+    A hash of the whole statement (the text after the atom header, case and
+    whitespace folded), not of ``fact_key``: rows captured before it held the
+    whole statement have it cut at 240 characters.
+    """
+    meta = dict((candidate or {}).get("metadata") or {})
+    if str(meta.get("template") or "").strip().lower() not in FACT_ATOM_TEMPLATES:
+        return ""
+    text = str((candidate or {}).get("text") or "").strip()
+    statement = next((text[len(prefix):] for prefix in CHAT_FACT_BOILERPLATE_PREFIXES if text.startswith(prefix)), text)
+    ident = " ".join(statement.split()).lower()
+    return hashlib.sha1(ident.encode("utf-8")).hexdigest() if ident else ""
 
 
 def candidate_origin_key(candidate: dict[str, Any] | None) -> str:

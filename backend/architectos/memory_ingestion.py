@@ -14,9 +14,13 @@ import time
 from typing import Any
 
 from .candidate_identity import (
+    AUTO_CAPTURE_MODE,
+    AUTO_CAPTURE_OPEN_OUTCOMES,
     CHAT_DUMP_TEMPLATE,
+    CHAT_FACT_BOILERPLATE_PREFIXES,
     CHAT_KEEPER_TEMPLATES,
     FACT_ATOM_TEMPLATES,
+    auto_capture_outcome,
     candidate_origin_key,
     origin_key_from_memory_node,
 )
@@ -27,6 +31,7 @@ from .code_revision import (
 )
 from .models import owned_by, stable_id
 from .storage import SQLiteMemoryRepository
+from .storage_candidates import CandidateStatusChanged
 
 _LOG = logging.getLogger(__name__)
 
@@ -85,14 +90,6 @@ DUPLICATE_STOPWORDS = {
     "granola", "meeting", "meetings", "attendees", "attendee", "creator", "note",
     "notes", "date", "gmt", "utc", "gmail.com", "summary", "action", "items",
 } | RU_STOPWORDS
-
-CHAT_FACT_BOILERPLATE_PREFIXES = (
-    "Durable fact extracted from a finished chat (not a full transcript).",
-    "Durable fact extracted from Ask (not a full transcript).",
-    "Durable fact captured from an MCP agent turn (not a full transcript).",
-    "Durable fact extracted from chat (not a full transcript).",
-)
-
 
 def _strip_chat_fact_boilerplate(text: str) -> str:
     stripped = (text or "").strip()
@@ -218,6 +215,14 @@ class MemoryIngestionEngine:
             origin_key = candidate_origin_key(enriched)
             if origin_key:
                 enriched["metadata"]["origin_key"] = origin_key
+            if is_fact_atom and metadata.get("capture_mode") == AUTO_CAPTURE_MODE:
+                # Auto capture judges every atom in the dedup gate: no origin, revision or
+                # near-duplicate rule may drop or relabel it before.
+                prepared.append(enriched)
+                if limit > 0 and len(prepared) >= limit:
+                    break
+                continue
+            if origin_key:
                 revision_hit = self._classify_origin_revision(enriched, origin_key, live_by_origin, decided_hashes)
                 if revision_hit is False:
                     # Identical or noise-only change against a live/decided origin.
@@ -519,8 +524,7 @@ class MemoryIngestionEngine:
                 new_meta = self._clear_duplicate_metadata(meta)
             if new_meta != meta:
                 item["metadata"] = new_meta
-                self.repository.update_memory_candidate(item)
-                updated += 1
+                updated += self._write_duplicate_tags(item)
             return updated
 
         if memory_hits:
@@ -549,8 +553,7 @@ class MemoryIngestionEngine:
                     })
                 if new_meta != meta:
                     item["metadata"] = new_meta
-                    self.repository.update_memory_candidate(item)
-                    updated += 1
+                    updated += self._write_duplicate_tags(item)
             return updated
 
         keeper = self._pick_cluster_keeper(members, prefer_unmarked=True)
@@ -576,9 +579,16 @@ class MemoryIngestionEngine:
                 })
             if new_meta != meta:
                 item["metadata"] = new_meta
-                self.repository.update_memory_candidate(item)
-                updated += 1
+                updated += self._write_duplicate_tags(item)
         return updated
+
+    def _write_duplicate_tags(self, item: dict[str, Any]) -> int:
+        """Store a pending candidate's new duplicate tags; 0 when another path decided it since it was listed."""
+        try:
+            self.repository.transition_memory_candidate(item, expected="candidate")
+        except CandidateStatusChanged:
+            return 0
+        return 1
 
     def _pick_cluster_keeper(
         self,
@@ -613,9 +623,11 @@ class MemoryIngestionEngine:
         pending: dict[str, dict[str, Any]] = {}
         live_by_origin: dict[str, dict[str, Any]] = {}
         owned_origins: set[str] = set()
-        for item in self.repository.list_memory_candidates(project_id, status=None, limit=None):
+        # A row waiting for its auto-capture retry holds no origin yet.
+        for item in self.repository.list_memory_candidates(project_id, status=None, limit=None, hide_retry=True):
             key = candidate_origin_key(item)
-            if not key:
+            if not key or auto_capture_outcome(item) in AUTO_CAPTURE_OPEN_OUTCOMES:
+                # An auto-capture closure that settles nothing about the fact never keeps it out.
                 continue
             status = str(item.get("status") or "")
             if status in {"promoted", "rejected"}:

@@ -899,15 +899,24 @@ class GateWritePathTests(unittest.TestCase):
         self.assertEqual(promoted["candidate"]["status"], "promoted")
         self.assertEqual(promoted["candidate"]["promoted_node_id"], existing["id"])
 
-    def test_chat_auto_accept_holds_value_updates_for_review(self) -> None:
-        self._add("Лимит API", "Лимит запросов 5000 в час", "Constraint")
-        update = {
-            "label": "Лимит API", "text": "Лимит запросов 9000 в час", "type": "Constraint",
-            "scope": "project", "project_id": "architectos", "metadata": {},
-        }
-        fresh = dict(update, label="Шрифт", text="Интерфейс использует шрифт Inter")
-        self.assertTrue(self.service._auto_accept_near_duplicate(update))
-        self.assertFalse(self.service._auto_accept_near_duplicate(fresh))
+    def test_chat_auto_accept_replaces_a_value_update_and_writes_a_fresh_fact(self) -> None:
+        def capture(chat: str, text: str) -> None:
+            self.service._enqueue_session_fact_atoms(  # noqa: SLF001 - the seam Ask and MCP turns share
+                "architectos", chat, 1,
+                [{"text": text, "type": "Constraint", "kind": "project", "confidence": 0.9, "source": "user_statement"}],
+                mode="strict", trigger="test", caller_project_id="architectos",
+            )
+
+        def live_texts() -> list[str]:
+            nodes = [node for node in self.repo.list_nodes() if node.metadata.get("template") == "chat_session_atom"]
+            return [node.text.rsplit("\n", 1)[-1] for node in nodes if node.status == "active" and not node.metadata.get("invalid_at")]
+
+        capture("chat-1", "Лимит запросов 5000 в час")
+        capture("chat-2", "Лимит запросов 9000 в час")
+        self.assertEqual(live_texts(), ["Лимит запросов 9000 в час"], "a value update from another turn replaces the old fact")
+        capture("chat-3", "Интерфейс использует шрифт Inter")
+        self.assertEqual(sorted(live_texts()), ["Интерфейс использует шрифт Inter", "Лимит запросов 9000 в час"])
+        self.assertEqual(self.repo.list_memory_candidates("architectos", "candidate", 50), [], "nothing waits for review")
 
     def _atom(self, template: str, fact_text: str) -> tuple[str, str, str]:
         """Label, body and type of the atom ``_enqueue_session_fact_atoms`` builds for one fact."""
@@ -2009,8 +2018,9 @@ class CallerProjectMatrixTests(unittest.TestCase):
                     if case.startswith("own"):
                         self.assertFalse(result["held"])
                         if case == "own_active" and entry == "auto_accept":
-                            # A repeat of a stored fact stays in review rather than auto-writing.
-                            self.assertEqual(result["candidate"]["status"], "candidate")
+                            # Auto capture drops a repeat of a stored fact: nothing written, nothing queued.
+                            self.assertEqual(result["candidate"]["status"], "rejected")
+                            self.assertEqual(result["candidate"]["metadata"]["auto_capture"]["outcome"], "duplicate")
                             self.assertEqual(self._view(seeded), before)
                             continue
                         self.assertEqual(result["id"], seeded)
@@ -2031,8 +2041,9 @@ class CallerProjectMatrixTests(unittest.TestCase):
                         continue
                     self.assertFalse(result["held"])
                     if case == "foreign_other" and entry == "auto_accept":
-                        # A near duplicate (even of another project's fact) stays in review.
-                        self.assertEqual(result["candidate"]["status"], "candidate")
+                        # Auto capture drops a repeat of another project's visible fact as held: nothing written or queued.
+                        self.assertEqual(result["candidate"]["status"], "rejected")
+                        self.assertEqual(result["candidate"]["metadata"]["auto_capture"]["outcome"], "held")
                         continue
                     self.assertNotEqual(result["id"], seeded)
                     created = self.repo.get_node(result["id"])

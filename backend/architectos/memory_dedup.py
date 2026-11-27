@@ -451,6 +451,8 @@ class DedupDecision:
     near_id: str = ""
     near_score: float = 0.0
     details: dict[str, Any] = field(default_factory=dict)
+    # ``source_hash`` of the target's index row the verdict was taken on (what the gate saw).
+    target_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"action": self.action}
@@ -632,14 +634,27 @@ class MemoryDedupGate:
             if verdict.action == "duplicate" and verdict.reason == "exact restatement":
                 verdict.target_id, verdict.target_label = node_id, str(row["label"] or "")
                 verdict.near_id, verdict.near_score = node_id, 1.0
+                verdict.target_hash = str(row["source_hash"])
                 return verdict
             if rank > best_rank or (rank == best_rank and verdict.score > best.score):
                 best.action, best.score, best.reason, best.details = (
                     verdict.action, verdict.score, verdict.reason, verdict.details,
                 )
                 best.target_id, best.target_label = node_id, str(row["label"] or "")
+                best.target_hash = str(row["source_hash"])
                 best_rank = rank
         return best
+
+    def same_statement_ids(self, label: str, text: str, node_type: str, scope: str, project_id: str | None) -> list[str]:
+        """Indexed atoms that state exactly this atom's statement (zero edit); [] for any other text."""
+        incoming = incoming_features(label, text)
+        if not incoming.template:
+            return []
+        return [
+            str(row["node_id"])
+            for row in self.repository.dedup_subject_rows(scope, project_id, subject_key(incoming))
+            if self.type_matches(str(row["node_type"]), node_type) and features_from_json(str(row["features"])).template == incoming.template
+        ]
 
     def near_score(self, incoming: FactFeatures, existing: FactFeatures) -> float:
         left, right = incoming.stems, existing.stems
@@ -763,6 +778,7 @@ class MemoryDedupGate:
             picked.append({
                 "node_id": node_id,
                 "label": str(row["label"] or ""),
+                "source_hash": str(row["source_hash"]),
                 "lexical": lexical,
                 "cosine": cosine,
                 "rank": max(lexical, cosine),

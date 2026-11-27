@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -18,6 +20,10 @@ def _sanitize_payload(value: Any) -> tuple[Any, bool]:
     from .storage import sanitize_payload
 
     return sanitize_payload(value)
+
+
+def _lease_expiry(ttl_s: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=ttl_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _strip_sensitive_settings(value: Any) -> Any:
@@ -292,6 +298,35 @@ class StorageSessionsMixin:
             if getattr(self._local, "transaction_connection", None) is None and writes == self._settings_writes:
                 self._settings_memo[key] = (now, raw)
         return json.loads(raw) if raw is not None else None
+
+    # A lease is a settings row every process on this database sees; it is read and written by
+    # direct SQL only, never through the get_setting memo (a stale read there would let two runs in).
+    def acquire_setting_lease(self, key: str, owner: str, ttl_s: int) -> bool:
+        """Take ``key`` for ``owner`` in one statement: a free key, or one whose holder let it expire."""
+        now = utc_now()
+        payload = json.dumps({"owner": owner, "pid": os.getpid(), "expires_at": _lease_expiry(ttl_s)}, sort_keys=True)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO settings(key, payload, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at "
+                "WHERE json_extract(settings.payload, '$.expires_at') <= ?",
+                (key, payload, now, now),
+            )
+        return cursor.rowcount == 1
+
+    def renew_setting_lease(self, key: str, owner: str, ttl_s: int) -> bool:
+        """Push the expiry of ``owner``'s lease on; False when it is no longer ``owner``'s."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE settings SET payload = json_set(payload, '$.expires_at', ?), updated_at = ? WHERE key = ? AND json_extract(payload, '$.owner') = ?",
+                (_lease_expiry(ttl_s), utc_now(), key, owner),
+            )
+        return cursor.rowcount == 1
+
+    def release_setting_lease(self, key: str, owner: str) -> None:
+        """Drop ``owner``'s lease; a lease another run took over after it expired stays."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key = ? AND json_extract(payload, '$.owner') = ?", (key, owner))
 
     def all_settings(self) -> dict[str, Any]:
         with self._connect() as conn:

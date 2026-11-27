@@ -31,7 +31,6 @@ async function loadSettings() {
   const capture = settings.memory_capture || {};
   const captureAggressiveness = document.querySelector("#capture-aggressiveness");
   const captureMinConfidence = document.querySelector("#capture-min-confidence");
-  const captureProjectConfidence = document.querySelector("#capture-project-min-confidence");
   const captureExtractor = document.querySelector("#capture-extractor");
   const captureIndexBudget = document.querySelector("#capture-index-budget");
   const chatCandidateTtl = document.querySelector("#chat-candidate-ttl");
@@ -62,10 +61,9 @@ async function loadSettings() {
   if (captureMode) captureMode.checked = true;
   if (captureAggressiveness) captureAggressiveness.value = capture.aggressiveness || "normal";
   if (captureMinConfidence) captureMinConfidence.value = capture.min_confidence ?? 0.7;
-  if (captureProjectConfidence) captureProjectConfidence.value = capture.auto_project_min_confidence ?? 0.85;
   if (captureExtractor) captureExtractor.value = capture.extractor || "auto";
   if (captureIndexBudget) captureIndexBudget.value = capture.budget_index_lines ?? 200;
-  renderCaptureStats(capture.stats_7d);
+  renderCaptureStats(capture.stats_7d, capture.mode || "auto");
   if (chatCandidateTtl) chatCandidateTtl.value = lifecycle.chat_candidate_ttl_days ?? 7;
   if (chatSessionIdle) chatSessionIdle.value = lifecycle.chat_session_idle_minutes ?? 30;
   if (chatStoreFactsOnly) chatStoreFactsOnly.checked = lifecycle.chat_store_facts_only !== false;
@@ -78,18 +76,34 @@ async function loadSettings() {
   fillIntegrationCredentials(settings.integrations || {});
 }
 
-function renderCaptureStats(stats) {
+function renderCaptureStats(stats, mode) {
   const el = document.querySelector("#capture-stats");
   if (!el) return;
   if (!stats) {
     el.textContent = "";
     return;
   }
-  let text = t("settings.captureStats")
-    .replace("{days}", String(stats.days ?? 7))
-    .replace("{saved}", String(stats.auto_saved ?? 0))
-    .replace("{queued}", String(stats.queued ?? 0))
-    .replace("{undone}", String(stats.undone ?? 0));
+  const auto = stats.auto_capture;
+  let text;
+  if (mode === "auto" && auto) {
+    const skipped = auto.skipped || {};
+    text = t("settings.captureStatsAuto")
+      .replace("{days}", String(stats.days ?? 7))
+      .replace("{saved}", String(auto.saved ?? 0))
+      .replace("{replaced}", String(auto.replaced ?? 0))
+      .replace("{duplicate}", String(skipped.duplicate ?? 0))
+      .replace("{conflict}", String(skipped.conflict ?? 0))
+      .replace("{low}", String(skipped.low_confidence ?? 0))
+      .replace("{other}", String(skipped.other ?? 0))
+      .replace("{undone}", String(auto.undone ?? 0));
+    if (auto.retrying) text += " " + t("settings.captureStatsRetrying").replace("{count}", String(auto.retrying));
+  } else {
+    text = t("settings.captureStats")
+      .replace("{days}", String(stats.days ?? 7))
+      .replace("{saved}", String(stats.auto_saved ?? 0))
+      .replace("{queued}", String(stats.queued ?? 0))
+      .replace("{undone}", String(stats.undone ?? 0));
+  }
   if (stats.llm_calls || stats.llm_fallbacks) {
     text += " " + t("settings.captureStatsLlm")
       .replace("{calls}", String(stats.llm_calls ?? 0))

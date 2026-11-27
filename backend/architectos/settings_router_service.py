@@ -15,6 +15,7 @@ import queue
 import threading
 from typing import Any
 
+from .candidate_identity import AUTO_CAPTURE_MODE
 from .embeddings import MemoryEmbeddingEngine, build_embedding_provider, probe_embedding_provider
 from .memory_capture import DEFAULT_MEMORY_CAPTURE, capture_from_legacy, legacy_mirror, normalize_capture_settings
 from .models import utc_now
@@ -307,6 +308,8 @@ class SettingsRouterServiceMixin:
         else:
             return
         self.repository.set_setting("memory_capture", {k: policy[k] for k in DEFAULT_MEMORY_CAPTURE})
+        if policy["mode"] != AUTO_CAPTURE_MODE:
+            self.release_auto_capture_retries(policy["mode"])
         life = dict(self.repository.get_setting("memory_lifecycle") or {})
         mirror = legacy_mirror(policy)
         if any(life.get(key) != value for key, value in mirror.items()):

@@ -88,11 +88,13 @@ Capture routes through `capture_memory_turn`, which is the same path MCP's
 
 - Raw dialogue is **never** stored — only extracted durable facts.
 - What happens to a fact is the **memory capture policy** (Settings → Memory
-  capture, `memory_capture.mode`): `auto` (default) writes facts above
-  `min_confidence` to memory at once, undoable; `review` queues every fact in the
-  **review queue** with a 7-day TTL; `off` captures nothing but explicit saves.
-  Conflicts, changed values and duplicates found by the dedup gate wait for a
-  person in every mode. See `docs/MEMORY_CAPTURE_RU.md`.
+  capture, `memory_capture.mode`): `auto` (default) writes a fact at once or
+  drops it, and nothing waits in the review queue: repeats are skipped, a changed
+  value replaces the project's own earlier fact (a rephrased one with a changed
+  value is written beside it, flagged), contradictions and facts below
+  `min_confidence` are dropped with a reason, and every write can be undone;
+  `review` queues every fact in the **review queue** with a 7-day TTL; `off`
+  captures nothing but explicit saves. See `docs/MEMORY_CAPTURE_RU.md` §4.5.
 - Capture runs as the hook's project: it never rewrites another project's node. A
   fact that restates another project's active node is held (nothing is written);
   a similar but different fact becomes a new node linked by `possible_duplicate_of`.
@@ -100,15 +102,15 @@ Capture routes through `capture_memory_turn`, which is the same path MCP's
 - Each fact carries a kind — `user` (preferences about the person, stored as a
   global `Preference`), `feedback` (corrections and confirmed approaches),
   `project` (decisions the code does not state) or `reference` (where to look
-  outside the repo) — and a confidence from `fact_signals`. In `auto`, project
-  facts need `auto_project_min_confidence` (0.85) unless the person said
-  "remember"; the other kinds need `min_confidence` (0.7).
+  outside the repo) — and a confidence from `fact_signals`. In `auto`, every kind
+  needs `min_confidence` (0.7); `auto_project_min_confidence` is kept in stored
+  settings for compatibility and no longer read.
 - With a real provider enabled (`memory_capture.extractor`: `auto`), the facts
   come from one model call per turn that sees what memory already holds; the
   rule-based extractor is the offline path and the fallback on any failure.
 - Secrets are redacted before anything is written.
 - Chit-chat is filtered out by `evaluate_chat_turn` before any candidate is made.
-- Cards land in the review queue with source **MCP** (`source_type=mcp`, label
+- In `review`, cards land in the review queue with source **MCP** (`source_type=mcp`, label
   `MCP fact:`), not Ask. If the same fact is later finalized from an Ask dialog,
   ArchitectOS keeps the MCP card and does not add an Ask duplicate.
 
