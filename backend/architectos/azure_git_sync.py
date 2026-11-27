@@ -31,12 +31,21 @@ class AzureGitSyncMixin:
         items = self._ingest_azure_git_candidates(project_id, ado_project, server_id, limit, payload)
         imported: list[dict[str, Any]] = []
         updated = 0
+        # Per-item linking re-read every node and edge (O(n²) on large imports); share one snapshot per batch.
+        link_context: dict[str, Any] = {
+            "nodes_snapshot": list(self.repository.list_nodes()),
+            "hub_cache": {},
+            "existing_edge_ids": self.repository.list_edge_ids(),
+            "project_root_cache": {},
+        } if items else {}
         for item in items:
             node, was_update = self._upsert_azure_git_memory_node(project_id, item)
             if was_update:
                 updated += 1
+            else:
+                link_context["nodes_snapshot"].append(node)
             imported.append(node.to_dict())
-            self.graph_auto_linker.link_node(node, project_id)
+            self.graph_auto_linker.link_node(node, project_id, **link_context)
         return {"imported": imported, "updated": updated, "count": len(imported)}
 
     def _ingest_azure_git_candidates(

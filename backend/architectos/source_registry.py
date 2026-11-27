@@ -352,9 +352,8 @@ def default_local_bindings(project_id: str) -> list[dict[str, Any]]:
                 "origin_label": origin_slug_from_parts(driver=driver) or name,
                 "name_customized": False,
                 "enabled": enabled,
-                "ingest_mode": "candidates",
+                "ingest_mode": "memory",
                 "schedule": {"enabled": enabled, "interval_minutes": 60, "on_startup": enabled},
-                "timeouts": {"item": 25, "source": 180},
                 "max_items": 0,
             },
             "created_at": now,
@@ -366,6 +365,17 @@ def default_local_bindings(project_id: str) -> list[dict[str, Any]]:
 def normalize_kind(value: Any) -> str:
     raw = str(value or "").strip().lower()
     return INGESTION_SOURCE_ALIASES.get(raw, raw)
+
+
+# Timeouts every source used to get by default. They are not a user choice: honouring them would
+# override the adapter defaults (Granola 240 s, Wiki 300 s, Boards ADO_SOURCE_TIMEOUT, ...).
+TEMPLATE_SOURCE_TIMEOUTS: tuple[dict[str, int], ...] = ({"item": 25, "source": 180}, {"item": 25, "total": 180})
+
+
+def configured_source_timeouts(config: dict[str, Any]) -> dict[str, Any] | None:
+    """``config.timeouts`` when a user set it; the old seeded template (an old process may rewrite it) is ignored."""
+    timeouts = config.get("timeouts")
+    return timeouts if isinstance(timeouts, dict) and timeouts not in TEMPLATE_SOURCE_TIMEOUTS else None
 
 
 def effective_ingest_cap(limit: int, *, default: int = 10_000) -> int:

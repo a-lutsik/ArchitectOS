@@ -45,13 +45,11 @@ class AzureBoardsParseMixin:
                 "name": name,
                 "url": url,
             })
-        if len(relations) > ADO_MAX_RELATIONS:
-            # Keep the most meaningful links (parent/child) first so hub items
-            # (Epics/Features with hundreds of relations) stay bounded.
-            priority = {"parent": 0, "child": 1, "related": 2}
-            relations.sort(key=lambda rel: priority.get(str(rel.get("link_type")), 3))
-            relations = relations[:ADO_MAX_RELATIONS]
-        return relations
+        # Parent/child first, then by id: hub items (Epics/Features with hundreds of relations) stay
+        # bounded, and the order no longer depends on whether links came from ``get`` or a link query.
+        priority = {"parent": 0, "child": 1, "related": 2}
+        relations.sort(key=lambda rel: (priority.get(str(rel.get("link_type")), 3), int(rel["work_item_id"])))
+        return relations[:ADO_MAX_RELATIONS]
 
     def _azure_boards_comments_from_payload(self, payload: Any) -> list[dict[str, Any]]:
         comments: list[dict[str, Any]] = []

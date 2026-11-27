@@ -27,13 +27,20 @@ class AzureWikiSyncMixin:
         pages = self._azure_wiki_collect_pages(ado_project, limit, payload)
         imported: list[dict[str, Any]] = []
         updated = 0
+        # Per-page linking re-read every node and edge (O(n²) on large wikis); share one snapshot per batch.
+        link_context: dict[str, Any] = {
+            "nodes_snapshot": list(self.repository.list_nodes()),
+            "hub_cache": {},
+            "existing_edge_ids": self.repository.list_edge_ids(),
+            "project_root_cache": {},
+        } if pages else {}
         for page in pages[:limit]:
             if self._ingest_deadline_expired(payload, "azure-wiki"):
                 break
             item = self._azure_wiki_page_item(project_id, ado_project, page, item_timeout=item_timeout)
             if not item:
                 continue
-            node, was_update = self._upsert_azure_wiki_memory_node(project_id, item)
+            node, was_update = self._upsert_azure_wiki_memory_node(project_id, item, link_context)
             if was_update:
                 updated += 1
             imported.append(node.to_dict())
@@ -221,7 +228,9 @@ class AzureWikiSyncMixin:
                                     chunks.append(text)
         return "\n\n".join(chunk.strip() for chunk in chunks if chunk and chunk.strip()).strip()
 
-    def _upsert_azure_wiki_memory_node(self, project_id: str, item: dict[str, Any]) -> tuple[Any, bool]:
+    def _upsert_azure_wiki_memory_node(
+        self, project_id: str, item: dict[str, Any], link_context: dict[str, Any] | None = None,
+    ) -> tuple[Any, bool]:
         metadata = dict(item.get("metadata") or {})
         page_key = str(metadata.get("wiki_page_key") or item.get("source_ref") or "").strip()
         existing = self._find_memory_node_by_wiki_page_key(project_id, page_key) if page_key else None
@@ -236,7 +245,7 @@ class AzureWikiSyncMixin:
             existing.updated_at = utc_now()
             node = self.repository.upsert_node(existing)
             node = self.memory_lifecycle.initialize_node(node, "azure_wiki_refresh")
-            self.graph_auto_linker.link_node(node, project_id)
+            self.graph_auto_linker.link_node(node, project_id, **(link_context or {}))
             return node, True
         node = self.repository.add_node(
             str(item.get("type") or "Doc"),
@@ -249,7 +258,9 @@ class AzureWikiSyncMixin:
             metadata,
         )
         node = self.memory_lifecycle.initialize_node(node, "azure_wiki")
-        self.graph_auto_linker.link_node(node, project_id)
+        if link_context:
+            link_context["nodes_snapshot"].append(node)
+        self.graph_auto_linker.link_node(node, project_id, **(link_context or {}))
         return node, False
 
     def _find_memory_node_by_wiki_page_key(self, project_id: str, page_key: str):

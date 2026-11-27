@@ -15,6 +15,7 @@ from .source_mcp_generic import ingest_generic_mcp_candidates
 from .source_registry import (
     LEGACY_AUTO_SOURCE_NAMES,
     LEGACY_SOURCE_BINDING_KEYS,
+    configured_source_timeouts,
     default_local_bindings,
     default_source_title,
     default_source_title_for,
@@ -119,7 +120,6 @@ class SourceRegistryMixin:
                     continue
                 slug = origin_slug_from_parts(driver="mcp", adapter=adapter, mcp_server_id=server_id, mcp_label=mcp_label, preset=server_id)
                 title = default_source_title(driver="mcp", adapter=adapter, kind=kind, mcp_server_id=server_id) or slug
-                default_mode = "memory" if adapter in {"azure-boards", "azure-git", "azure-wiki"} else "candidates"
                 self.upsert_project_source({
                     "project_id": project_id,
                     "kind": kind,
@@ -133,7 +133,7 @@ class SourceRegistryMixin:
                         "tool_map": preset_tool_map(adapter, kind),
                         "enabled": server_enabled,
                         "discovered": True,
-                        "ingest_mode": default_mode,
+                        "ingest_mode": "memory",
                         "name_customized": False,
                         "origin_label": slug,
                         "default_title": title,
@@ -293,9 +293,8 @@ class SourceRegistryMixin:
             schedule["enabled"] = bool(incoming_config["enabled"])
             merged_config["schedule"] = schedule
         merged_config.setdefault("enabled", False)
-        merged_config.setdefault("ingest_mode", "candidates")
+        merged_config.setdefault("ingest_mode", "memory")
         merged_config.setdefault("schedule", {"enabled": False, "interval_minutes": 60, "on_startup": False})
-        merged_config.setdefault("timeouts", {"item": 25, "source": 180})
         merged_config.setdefault("max_items", 0)
         source = Source(
             id=source_id,
@@ -520,7 +519,9 @@ class SourceRegistryMixin:
         direct = ingest_mode == "memory"
         mcp_direct = ingest_mode in {"memory", "mixed"}
         timeout_key = str(cfg.get("adapter") or driver or kind)
-        timed_payload = self._with_ingest_timeouts(timeout_key, {**payload, **cfg})
+        source_timeouts = configured_source_timeouts(cfg)
+        # The request goes last: its explicit timeouts must not be replaced by cfg["timeouts"].
+        timed_payload = self._with_ingest_timeouts(timeout_key, {**cfg, **payload, "_source_timeouts": source_timeouts})
         item_timeout = float(timed_payload.get("_ingest_item_timeout") or 25)
         project = self.repository.get_project(project_id)
         root_raw = str(payload.get("root_path") or (project.root_path if project and project.root_path else self.project_root))
@@ -569,10 +570,10 @@ class SourceRegistryMixin:
                 server_id = str(cfg.get("mcp_server_id") or "")
 
                 def run_mcp(fn):
-                    return self._run_source_with_timeout(timeout_key, payload, warnings, fn)
+                    return self._run_source_with_timeout(timeout_key, {**payload, "_source_timeouts": source_timeouts}, warnings, fn)
 
                 if adapter == "granola":
-                    raw = run_mcp(lambda timed: self._ingest_granola_candidates(project_id, cap, timed)) or []
+                    raw = run_mcp(lambda timed: self._ingest_granola_candidates(project_id, cap, timed, cfg)) or []
                     candidates = self._annotate_candidates(list(raw), source)
                 elif adapter == "azure-boards":
                     if mcp_direct:
@@ -629,7 +630,13 @@ class SourceRegistryMixin:
                     candidates = self._annotate_candidates(list(raw), source)
             else:
                 raise ValueError(f"Unsupported source driver: {driver}")
-        except (MCPError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one broken source must not abort the project's other sources
+            if not isinstance(exc, (MCPError, ValueError)):
+                _LOG.exception(
+                    "ingest source failed: project=%s source=%s (%s) driver=%s adapter=%s",
+                    project_id, source_name, source_id, driver, cfg.get("adapter") or "",
+                )
+                self._log_ingest(f"{source_name} failed: {type(exc).__name__}: {exc}", level="error", source=source_name)
             warnings.append(f"{source_name}: {exc}")
             cfg["last_run_at"] = utc_now()
             cfg["last_run_error"] = str(exc)

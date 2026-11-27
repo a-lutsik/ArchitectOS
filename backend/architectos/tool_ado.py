@@ -176,6 +176,17 @@ def ado_call_plan(op: str, args: dict[str, Any]) -> list[tuple[str, dict[str, An
             ("wit_work_item", {"action": "get", "id": item_id, "expand": BOARDS_EXPAND_LEVELS.get(expand, "Relations")}),
             ("wit_get_work_item", {"id": item_id, "expand": expand}),
         ])
+    if op == "get_batch":
+        ids = [int(value) for value in data.get("ids") or [] if int(value) > 0]
+        if not ids:
+            raise ValueError("boards get_batch requires work item ids")
+        batch: dict[str, Any] = {"ids": ids}
+        if data.get("fields"):
+            batch["fields"] = [str(field) for field in data["fields"]]
+        return scoped([
+            ("wit_work_item", {"action": "get_batch", **batch}),
+            ("wit_get_work_items_batch_by_ids", dict(batch)),
+        ])
     if op == "list_comments":
         item_id = int(data.get("workItemId") or data.get("id") or 0)
         if item_id <= 0:

@@ -1,6 +1,6 @@
 /* App bootstrap: event wiring + startup sequence. ES module, imported last by main.js. */
 import { configureAgentHooks, rerenderAgentHooksScope } from "./agent-hooks.js";
-import { api } from "./api-client.js";
+import { api, watchServerRestart } from "./api-client.js";
 import { askAgentInstallCommand, bindChatComposer, copyInstallCommand, switchView } from "./ask-ui.js";
 import { cancelActiveRun, finalizeChatSession, sendChatMessage, startNewAskThread, syncAskHeaderActions } from "./chat.js";
 import { analyzeCodeProject, installCodeLanguageServer } from "./code-intel.js";
@@ -388,6 +388,7 @@ async function bootstrap() {
   await maybeShowOnboarding();
   syncStartupMemoryRescan().catch(() => {});
 }
+watchServerRestart();
 bootstrap().catch(showError);
 
 // Language dropdown toggle

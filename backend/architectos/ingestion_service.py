@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import threading
+import time
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
@@ -158,13 +159,24 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
         threading.Thread(target=worker, name="architectos-memory-ingest", daemon=True).start()
         return {"scheduled": True, **self.memory_ingest_status()}
 
+    def _source_ingest_mode(self, binding: dict[str, Any]) -> str:
+        """The binding's own ingest mode (default memory); ingest_source_binding still rejects an invalid value."""
+        try:
+            return self._normalize_ingest_mode(dict(binding.get("config") or {}).get("ingest_mode"))
+        except ValueError:
+            return "memory"
+
     def ingest_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
         project_id = str(payload.get("project_id") or "architectos")
         self.ensure_project_sources(project_id)
         bindings = self._sources_for_ingest_request(project_id, payload)
         prepare_limit = max(0, int(payload.get("limit") or 0))
-        ingest_mode = self._normalize_ingest_mode(payload.get("ingest_mode") or payload.get("mode"))
-        direct_to_memory = ingest_mode == "memory"
+        requested_mode = payload.get("ingest_mode") or payload.get("mode")
+        ingest_mode = self._normalize_ingest_mode(requested_mode)
+        if not requested_mode:
+            # Without an explicit request mode each source's own ingest_mode (default memory) decides.
+            source_modes = {self._source_ingest_mode(item) for item in bindings}
+            ingest_mode = source_modes.pop() if len(source_modes) == 1 else "per-source" if source_modes else ingest_mode
         source_labels = [str(item.get("name") or item.get("kind") or "") for item in bindings]
         with self._memory_ingest_lock:
             progress_owned = not bool(self._memory_ingest_state.get("running"))
@@ -179,7 +191,9 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             f"Starting ingest · project={project_id} · mode={ingest_mode} · sources={', '.join(source_labels) or 'none'}",
             current="starting",
         )
-        candidates: list[dict[str, Any]] = []
+        # Candidates of sources in memory mode are written directly; the rest go to the review queue.
+        direct_candidates: list[dict[str, Any]] = []
+        queued_candidates: list[dict[str, Any]] = []
         warnings: list[str] = []
         boards_imported: list[dict[str, Any]] = []
         boards_updated = 0
@@ -192,7 +206,8 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                 name = str(binding.get("name") or binding.get("kind") or "source")
                 self._log_ingest(f"Scanning {name}…", source=name, current=name)
                 result = self.ingest_source_binding(binding, project_id, payload, warnings)
-                candidates.extend(list(result.get("candidates") or []))
+                binding_mode = ingest_mode if requested_mode else self._source_ingest_mode(binding)
+                (direct_candidates if binding_mode == "memory" else queued_candidates).extend(list(result.get("candidates") or []))
                 imported = list(result.get("imported") or [])
                 adapter = str(dict(binding.get("config") or {}).get("adapter") or "")
                 if adapter == "azure-boards":
@@ -207,19 +222,24 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                 count = len(result.get("candidates") or []) + len(imported)
                 self._log_ingest(f"{name} done · {count} item(s)", source=name)
             self._log_ingest(
-                f"Preparing {'memory writes' if direct_to_memory else 'review queue'} from {len(candidates)} raw candidate(s)…",
+                f"Preparing {len(direct_candidates)} raw candidate(s) for memory writes and {len(queued_candidates)} for the review queue…",
                 current="prepare",
             )
-            prepared = self.ingestion_engine.prepare_candidates(project_id, candidates, prepare_limit)
-            skipped_reviewed = int(getattr(self.ingestion_engine, "skipped_reviewed", 0) or 0)
+            skipped_reviewed = 0
+            prepared_direct: list[dict[str, Any]] = []
+            prepared_queue: list[dict[str, Any]] = []
+            for raw, prepared in ((direct_candidates, prepared_direct), (queued_candidates, prepared_queue)):
+                # ``limit`` caps the run as a whole: the queue only gets what the direct writes left over.
+                group_limit = max(0, prepare_limit - len(prepared_direct)) if prepare_limit else 0
+                if raw and (not prepare_limit or group_limit):
+                    prepared.extend(self.ingestion_engine.prepare_candidates(project_id, raw, group_limit))
+                    skipped_reviewed += int(getattr(self.ingestion_engine, "skipped_reviewed", 0) or 0)
             if skipped_reviewed:
                 self._log_ingest(f"Skipped {skipped_reviewed} already-reviewed source(s)", current="prepare")
-            if direct_to_memory:
-                written_nodes = self._write_candidates_directly_to_memory(project_id, prepared)
-                saved: list[dict[str, Any]] = []
-            else:
-                written_nodes = []
-                saved = [self.repository.upsert_memory_candidate(candidate) for candidate in prepared]
+            written_nodes = self._write_candidates_directly_to_memory(project_id, prepared_direct) if prepared_direct else []
+            saved: list[dict[str, Any]] = []
+            if prepared_queue:
+                saved = [self.repository.upsert_memory_candidate(candidate) for candidate in prepared_queue]
                 if saved:
                     self.ingestion_engine.refresh_candidate_duplicate_flags(project_id)
                     saved = [
@@ -337,6 +357,17 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
 
     def _write_candidates_directly_to_memory(self, project_id: str, candidates: list[dict[str, Any]]) -> list[Any]:
         written = []
+        started = time.monotonic()
+        # Auto-linking re-read every node and edge per written node (O(n²) on a
+        # large batch); share one snapshot, hub cache and edge-id set instead.
+        nodes_snapshot: list[Any] | None = list(self.repository.list_nodes()) if candidates else None
+        hub_cache: dict[tuple[str, str | None, str], Any] | None = {} if candidates else None
+        project_root_cache: dict[str, Any] | None = {} if candidates else None
+        existing_edge_ids: set[str] | None = self.repository.list_edge_ids() if candidates else None
+        _LOG.info(
+            "direct memory write: project=%s candidates=%d existing_nodes=%d",
+            project_id, len(candidates), len(nodes_snapshot or ()),
+        )
         for candidate in candidates:
             scope = str(candidate.get("scope") or "project")
             metadata = self._promoted_candidate_metadata(candidate)
@@ -360,13 +391,25 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                 source_id=source_id,
             )
             node = self.memory_lifecycle.initialize_node(node, "autoscan_direct")
-            self.graph_auto_linker.link_node(node, project_id)
+            nodes_snapshot.append(node)
+            self.graph_auto_linker.link_node(
+                node,
+                project_id,
+                hub_cache=hub_cache,
+                existing_edge_ids=existing_edge_ids,
+                nodes_snapshot=nodes_snapshot,
+                project_root_cache=project_root_cache,
+            )
             if str(candidate.get("source_type") or "") == "azure-boards":
                 self._link_azure_boards_relations(node, candidate)
             revision_of = str(cand_meta.get("revision_of") or "").strip()
             if is_revision and revision_of and revision_of != node.id:
                 self._apply_revision_supersede(node, revision_of, candidate)
             written.append(node)
+        _LOG.info(
+            "direct memory write done: project=%s written=%d in %.1fs",
+            project_id, len(written), time.monotonic() - started,
+        )
         return written
 
     NEAR_DUPLICATE_SIMILARITY = MemoryDedupGate.NEAR_DUPLICATE_SIMILARITY

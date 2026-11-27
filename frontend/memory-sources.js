@@ -1351,9 +1351,8 @@ async function buildAddSourceDraft() {
     driver,
     enabled: false,
     schedule: { enabled: false, interval_minutes: 60, on_startup: false },
-    timeouts: { item: 25, total: 180 },
     max_items: 0,
-    ingest_mode: "candidates",
+    ingest_mode: "memory",
   };
   if (driver === "http") {
     config.http = buildHttpConfigFromForm();
