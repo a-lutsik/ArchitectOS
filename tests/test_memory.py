@@ -1960,6 +1960,42 @@ class ArchitectOSMemoryTests(unittest.TestCase):
             labels = {item["label"] for item in items["items"]}
             self.assertIn("Doc: docs/architecture.md", labels)
 
+    def test_direct_ingest_keeps_same_title_items_of_a_generic_mcp_source_apart(self) -> None:
+        bodies = {
+            "i1": "Payments team agreed to migrate the ledger service to Postgres.",
+            "i2": "Frontend dashboard charts move to a shared palette with dark mode.",
+        }
+
+        class TrackerMCP:
+            def call_tool(self, server_id, tool, arguments, timeout=None):
+                if tool != "list_items":
+                    raise MCPError(tool)
+                return {"items": [{"id": item_id, "title": "Weekly sync", "body": body} for item_id, body in bodies.items()]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ArchitectOSService(Path(tmp))
+            service.mcp_manager = TrackerMCP()
+            source = service.create_source({
+                "project_id": "architectos", "kind": "issues", "name": "Tracker",
+                "config": {"driver": "mcp", "adapter": "tracker", "mcp_server_id": "tracker", "tool_map": {"list": "list_items"}, "enabled": True},
+            })
+            payload = {"project_id": "architectos", "sources": [source["id"]], "limit": 0}
+
+            def tracker_nodes() -> list[tuple[str, str, str]]:
+                # One row per node: a second copy of an item shows as its own row.
+                return sorted((node.metadata["source_ref"], node.id, node.text) for node in service.repository.list_nodes() if node.label == "Tracker: Weekly sync")
+
+            first = service.ingest_memory(payload)
+            nodes = tracker_nodes()
+            service.ingest_memory(payload)
+            after = tracker_nodes()
+        self.assertEqual(first["direct_count"], 2)
+        self.assertEqual([item_id for item_id, _, _ in nodes], sorted(bodies))
+        for item_id, _, text in nodes:
+            self.assertIn(bodies[item_id], text)
+        # A re-run rewrites each item's own node: no copy appears beside it.
+        self.assertEqual(after, nodes)
+
     def test_memory_ingest_can_explicitly_create_review_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -403,6 +403,48 @@ class GranolaIngestTests(unittest.TestCase):
         self.assertLess(elapsed, 10.0)
         self.assertGreaterEqual(result["count"], 10)  # the first chunk is kept, not lost to the transcript calls
 
+    WEEKLY_DETAILS = {
+        "m1": "Payments team agreed to migrate the ledger service to Postgres next quarter.",
+        "m2": "Frontend review: the dashboard charts move to a shared palette and dark mode.",
+        "m3": "Hiring update: two backend engineers join in January, onboarding owned by Kate.",
+    }
+
+    @staticmethod
+    def _meeting_nodes(service: ArchitectOSService) -> list[tuple[str, str, str]]:
+        """``(meeting id, node id, text)`` of every meeting node, so a second copy of a meeting shows as its own row."""
+        return sorted((node.metadata["meeting_id"], node.id, node.text) for node in service.repository.list_nodes() if node.metadata.get("meeting_id"))
+
+    def test_direct_ingest_keeps_same_title_meetings_apart(self) -> None:
+        fake = FakeGranolaMCP(pages={"": [_meeting_xml(mid, "Weekly sync") for mid in self.WEEKLY_DETAILS]}, recent=[], details=self.WEEKLY_DETAILS)
+        payload = {"project_id": "architectos", "sources": ["granola"], "limit": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._service(tmp, fake)
+            first = service.ingest_memory(payload)
+            nodes = self._meeting_nodes(service)
+            again = service.ingest_memory(payload)
+            after = self._meeting_nodes(service)
+        self.assertEqual(first["ingest_mode"], "memory")
+        self.assertEqual([meeting_id for meeting_id, _, _ in nodes], sorted(self.WEEKLY_DETAILS))
+        for meeting_id, _, text in nodes:
+            self.assertIn(self.WEEKLY_DETAILS[meeting_id], text)
+        # A re-run is a no-op: every meeting keeps its one node and its content.
+        self.assertEqual(again["direct_count"], 0)
+        self.assertEqual(after, nodes)
+
+    def test_direct_ingest_restores_meetings_a_shared_title_node_had_overwritten(self) -> None:
+        # The state the label-derived id left behind: one node holding the meeting written last.
+        fake = FakeGranolaMCP(pages={"": [_meeting_xml("m3", "Weekly sync")]}, recent=[], details=self.WEEKLY_DETAILS)
+        payload = {"project_id": "architectos", "sources": ["granola"], "limit": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._service(tmp, fake)
+            service.ingest_memory(payload)
+            collapsed = self._meeting_nodes(service)
+            fake.pages = {"": [_meeting_xml(mid, "Weekly sync") for mid in self.WEEKLY_DETAILS]}
+            service.ingest_memory(payload)
+            nodes = self._meeting_nodes(service)
+        self.assertEqual([meeting_id for meeting_id, _, _ in nodes], sorted(self.WEEKLY_DETAILS))
+        self.assertIn(collapsed[0], nodes)  # m3 keeps its node, id and content
+
 
 if __name__ == "__main__":
     unittest.main()

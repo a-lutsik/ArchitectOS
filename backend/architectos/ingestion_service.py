@@ -369,6 +369,7 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             "direct memory write: project=%s candidates=%d existing_nodes=%d",
             project_id, len(candidates), len(nodes_snapshot or ()),
         )
+        stored_beside = 0
         for candidate in candidates:
             scope = str(candidate.get("scope") or "project")
             metadata = self._promoted_candidate_metadata(candidate)
@@ -380,17 +381,29 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
             is_revision = bool(cand_meta.get("revision"))
             content_hash = str(cand_meta.get("content_hash") or "").strip()
             interface_id = f"rev:{content_hash}" if is_revision and content_hash else None
-            node = self.repository.add_node(
-                str(candidate.get("type") or "Lesson"),
-                str(candidate.get("label") or "AutoScan memory"),
-                scope,
-                str(candidate.get("text") or ""),
-                self._memory_project_id_for_scope(scope, project_id),
-                interface_id,
-                float(candidate.get("confidence") or 0.72),
-                metadata,
-                source_id=source_id,
-            )
+            node_type = str(candidate.get("type") or "Lesson")
+            label = str(candidate.get("label") or "AutoScan memory")
+            text = str(candidate.get("text") or "")
+            node_project = self._memory_project_id_for_scope(scope, project_id)
+            # The id check and the INSERT OR REPLACE hold one write lock (see add_memory).
+            with self.repository.transaction():
+                # A revision's interface id already keeps it off its predecessor's id (as in promote).
+                id_salt = "" if interface_id is not None else self._source_item_id_salt(candidate, node_type, label, scope, node_project, text)
+                node = self.repository.add_node(
+                    node_type,
+                    label,
+                    scope,
+                    text,
+                    node_project,
+                    interface_id,
+                    float(candidate.get("confidence") or 0.72),
+                    metadata,
+                    source_id=source_id,
+                    id_salt=id_salt,
+                )
+            if id_salt:
+                stored_beside += 1
+                _LOG.debug("direct memory write: candidate %s stored as %s beside another item under its label", candidate.get("id"), node.id)
             node = self.memory_lifecycle.initialize_node(node, "autoscan_direct")
             nodes_snapshot.append(node)
             self.graph_auto_linker.link_node(
@@ -410,10 +423,27 @@ class IngestionServiceMixin(IngestionTimeoutsMixin, IngestionRescanMixin, Ingest
                     self._mark_related_facts_source_stale(superseded, node)
             written.append(node)
         _LOG.info(
-            "direct memory write done: project=%s written=%d in %.1fs",
-            project_id, len(written), time.monotonic() - started,
+            "direct memory write done: project=%s written=%d stored_beside_same_label=%d in %.1fs",
+            project_id, len(written), stored_beside, time.monotonic() - started,
         )
         return written
+
+    def _source_item_id_salt(
+        self, candidate: dict[str, Any], node_type: str, label: str, scope: str, project_id: str | None, text: str
+    ) -> str:
+        """Id salt of a source item written straight to memory.
+
+        Node ids derive from type+scope+label, so two items under one label (recurring
+        meetings with one title) shared a node and the later one replaced the earlier.
+        The label id stays the item's own when it already holds this item (same
+        candidate id), so a re-ingest rewrites it in place; another item is stored
+        beside it by the rule an internal accept uses (``_label_collision_salt``).
+        Callers hold ``repository.transaction()`` around this and the write.
+        """
+        holder = self.repository.get_node(self.repository.memory_node_id(node_type, label, scope, project_id))
+        if holder is not None and dict(holder.metadata or {}).get("candidate_id") == candidate.get("id"):
+            return ""
+        return self._label_collision_salt(node_type, label, scope, project_id, None, text)
 
     NEAR_DUPLICATE_SIMILARITY = MemoryDedupGate.NEAR_DUPLICATE_SIMILARITY
 
