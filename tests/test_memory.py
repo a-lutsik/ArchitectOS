@@ -3167,6 +3167,14 @@ class ArchitectOSMemoryTests(unittest.TestCase):
                 self.assertTrue(redacted)
                 self.assertNotIn(key, text)
                 self.assertNotIn("1234", text.replace("[REDACTED]", ""))
+        # A static header token without digits or capitals is a secret too, quoted or under another header name.
+        for header in (
+            '{"Authorization": "Bearer supersecrettoken"}',
+            "headers = {'Authorization': 'Bearer supersecrettoken'}",
+            "X-Api-Auth: Bearer supersecrettoken",
+        ):
+            with self.subTest(header=header):
+                self.assertNotIn("supersecrettoken", sanitize_text(header)[0])
         # The key-shape look-ahead is bounded: a long run of hyphenated words is scanned in linear time.
         started = time.monotonic()
         for degenerate in ("task-" * 4000, "sk-" * 6666, "github_pat_" * 2000):
