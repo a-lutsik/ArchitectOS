@@ -354,7 +354,8 @@ class ChatSessionServiceMixin:
             fact_text = str(fact.get("text") or "").strip()
             if len(fact_text) < 18:
                 continue
-            label_seed = fact_text[:72]
+            # Redacted before the cut, as the evidence is: a key cut in two may no longer look like one.
+            label_seed = sanitize_text(fact_text)[0][:72]
             fact_subject = str(fact.get("subject") or "").strip() or infer_fact_subject(fact_text)
             candidate = {
                 # The whole statement: two facts of one turn that share a long opening are two candidates.
