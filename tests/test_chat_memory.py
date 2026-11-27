@@ -46,6 +46,22 @@ class ChatMemoryGateTests(unittest.TestCase):
         self.assertTrue(facts)
         self.assertIn("API keys", facts[0]["text"])
 
+    def test_a_list_of_rules_yields_statements_without_the_list_markers(self) -> None:
+        verdict = evaluate_chat_turn(
+            "1. Never commit directly to main.\n- Always run pytest before pushing.\n* [x] Never store secrets in git.",
+            "",
+            mode="strict",
+        )
+        self.assertEqual(
+            [fact["text"] for fact in verdict.facts],
+            ["Never commit directly to main.", "Always run pytest before pushing.", "Never store secrets in git."],
+        )
+        single = extract_durable_facts("- Constraint: the nightly export never runs on weekends.", "")
+        self.assertEqual([fact["text"] for fact in single], ["Constraint: the nightly export never runs on weekends."])
+        # Too short for the extractor: the strict fallback keeps the whole line, still without its marker.
+        fallback = evaluate_chat_turn("- Never use tabs.", "", mode="strict")
+        self.assertEqual([fact["text"] for fact in fallback.facts], ["Never use tabs."])
+
     def test_facts_from_memory_blob_splits_durable_lines(self) -> None:
         from backend.architectos.chat_memory import facts_from_memory_blob
 

@@ -37,7 +37,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .chat_memory import _FACT_TYPE_RANK
+from .chat_memory import _FACT_TYPE_RANK, strip_list_markers
 from .memory_ingestion import (
     CHAT_FACT_BOILERPLATE_PREFIXES,
     DUPLICATE_STOPWORDS,
@@ -94,9 +94,6 @@ _VALUE_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
 # One number written with thousands separators or a decimal comma: "12,000ms" is "12000ms", "1,5" is "1.5".
 _THOUSANDS_RE = re.compile(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:%|[^\W\d_]+)?")
 _DECIMAL_COMMA_RE = re.compile(r"[-+]?\d+,\d+(?:%|[^\W\d_]+)?")
-# Markers opening a list item ("1.", "1)", "-", "•", "*", "#", ">", "[x]", "[ ]", "(1)") are no words:
-# they are dropped from an atom statement, "1. X" and "X" are one statement.
-_LIST_MARKER_RE = re.compile(r"(?:\d+[.)]|[-‐‑‒–—―•*#>]|\[[ x]?\]|\(\d+\))\s+", re.IGNORECASE)
 # Short upper-case words are names, not filler: "Service A" vs "Service B", "БД", "UI".
 _SHORT_NAME_RE = re.compile(r"(?<!\w)[^\W\d_a-zа-яё]{1,2}(?!\w)")
 _NUMBER_RE = re.compile(r"^[-+−]?v?\d+(?:[.,:/\-]\d+)*[^\W\d_%°]*[%°]?$")
@@ -228,9 +225,7 @@ def statement_tokens(statement: str) -> tuple[str, ...]:
     ``NEGATION_MARKER`` after its carrier.
     """
     tokens: list[str] = []
-    while marker := _LIST_MARKER_RE.match(statement):
-        statement = statement[marker.end():]
-    words = statement.split()
+    words = strip_list_markers(statement).split()
     for index, raw in enumerate(words):
         folded = unicodedata.normalize("NFC", raw).casefold().translate(_TOKEN_CHARACTERS)
         token = folded.lstrip(_TOKEN_OPENING).rstrip(_TOKEN_CLOSING)

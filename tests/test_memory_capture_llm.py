@@ -97,6 +97,27 @@ class LlmExtractorTests(unittest.TestCase):
         self.assertIn("ALREADY KNOWN", prompt)
         self.assertIn("USER:", prompt)
 
+    def test_the_prompt_asks_for_lasting_facts_and_excludes_task_state_and_harness_text(self) -> None:
+        self._enable_llm()
+        with self._route(_reply([])) as route:
+            self.service.capture_memory_turn(TURN, project_id="architectos")
+        prompt = route.call_args.args[1].message
+        project = next(line for line in prompt.splitlines() if line.startswith('- "project":'))
+        self.assertNotIn("status", project)
+        self.assertIn("stays true after the current task is finished", project)
+        for exclusion in (
+            "the state, progress or outcome of a task, round, stage, run, review or pull request",
+            "instructions for the current task, round or session only",
+            "temporary or scratch paths",
+            "session, task, tool-call, run and agent ids",
+            "text the person did not write",
+            "questions and requests",
+            "a month from now",
+        ):
+            with self.subTest(exclusion=exclusion):
+                self.assertIn(exclusion, " ".join(prompt.split()))
+        self.assertIn('return {"facts": []}', prompt)
+
     def test_known_block_lists_stored_memory(self) -> None:
         self._enable_llm()
         self.service.add_memory({"label": "Хранилище", "text": "Данные проекта лежат в локальной базе SQLite", "type": "Decision"})
